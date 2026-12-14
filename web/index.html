@@ -956,7 +956,7 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
           S.providers.filter((x) => Boolean(x.attach) === own).map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
         ${p.attach ? `<p class="note" style="margin-bottom:9px">Run this where ${esc(p.label)} is signed in, in a SparkLive folder. With none there, <code>git clone https://github.com/Enntity/sparklive</code> first: it needs only Python.</p>
           <div class="keyrow"><code class="f-cmd">${esc(attachCommand(p))}</code><button class="link f-copy">Copy</button></div>` : ""}
-        ${p.id === "custom" || p.id === "ollama" ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
+        ${p.id === "custom" || p.id === "ollama" || p.endpoint ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
         ${!p.key_env ? "" : p.has_key && !replacing
           ? `<div class="keyrow"><i class="dot ok"></i><span>Key saved on this box</span><button class="link f-replace">Replace</button></div>`
           : `<label class="field">API key<input class="f-key" type="password" autocomplete="off" value="${esc(key)}"

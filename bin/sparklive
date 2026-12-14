@@ -529,7 +529,7 @@ def main() -> int:
 
     p_br = sub.add_parser("bridge", help="Inspect or switch the live Voice-Call Bridge bot backend")
     p_br.add_argument("--url", default="http://127.0.0.1:8790")
-    p_br.add_argument("--kind", choices=["local-glitter", "openai", "anthropic", "claude-code", "codex", "agent-ws", "echo"])
+    p_br.add_argument("--kind", choices=["local-glitter", "openai", "anthropic", "fish-thinker", "claude-code", "codex", "agent-ws", "echo"])
     p_br.add_argument("--base-url", default="")
     p_br.add_argument("--model", default="")
     p_br.add_argument("--api-key", default="")

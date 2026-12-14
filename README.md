@@ -19,6 +19,7 @@ SparkLive gives any AI a face and a voice you can call from a browser or the nat
 - **Voice-Call Bridge (`bridge/`)**: turn-taking, barge-in, sentence-by-sentence speech, and the choice of voice register and expression for each line, so any streaming text model can hold a spoken conversation.
 - **A mind per avatar (`bridge/minds.py`, `/v1/mind/*`)**: each avatar has a name, a short description of who they are, and a brain.
   - **Direct model**: one streaming call per turn. Pick a provider (Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, any OpenAI-compatible endpoint, or the model on this Spark), add your key, choose a model. The avatar knows its name and manner and holds a conversation, and that is all it is.
+  - **A model that listens**: Fish Audio Realtime1-Mini Thinker, in the same list. It is sent your voice itself, so it hears how a thing was said, and the avatar speaks its words. You serve the model yourself, or on a Mac the engine runs it natively on MLX (`./bin/sparklive local --llm-model <converted folder>`); see [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md#9-fish-audio-realtime1-mini-thinker-a-mind-that-listens).
   - **Enntity Runtime**: hands the turn to a connected Enntity Runtime entity, which brings its own identity, memory and body language. SparkLive gives it the face and voice. The runtime is not public yet.
   - **Your own agent**: choose Claude Code or Codex in the same list. The panel shows the one command to run where that agent is signed in, and turns green when it has attached and answered. Any other program can speak over the agent WebSocket (`/ws/agent`). See [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md).
 - **Avatar Studio (`studio/`, in the web page)**: Face, Voice, Mind, Meet. See [docs/AVATAR_STUDIO.md](docs/AVATAR_STUDIO.md).
@@ -140,6 +141,7 @@ SparkLive's code is Apache-2.0. The models are not ours, and each pack carries i
 | `qwen-image-2.1-turbo-nvfp4` (portraits) | Qwen-Image 2.1 Turbo | Qwen Research License | **Research and evaluation only.** No commercial use without a license from Alibaba Cloud. You can skip it by uploading a photo instead of describing a face. |
 | `qwen4-35b-a3b` (mind, `single-box`) | Qwen4-35B-A3B, with a RadixArk DFlash2 drafter | Apache-2.0 | Commercial use allowed. |
 | `qwen3-embedding-4b` (`single-box`) | Qwen3-Embedding-4B | Apache-2.0 | Commercial use allowed. |
+| none: you serve it (optional mind) | Fish Audio Realtime1-Mini Thinker | Fish Audio Community License 1.1 | Not installed by SparkLive. Free for research and non-commercial use, and for commercial use while annual revenue is under USD 500,000. A hosted service needs a written license from Fish Audio. |
 | `mira-avatar` (starter avatar) | Made by us with the models above | CC BY 4.0 | Use, change and share with credit to Enntity. Not a real person: face, motion and voice are all generated. |
 
 This table is a summary, not legal advice; the license text in each pack governs. Built with Fish Audio. Built with Qwen.
@@ -151,6 +153,9 @@ Instead of a per-avatar mind, the whole bridge can be pointed at one bot:
 ```bash
 # Any OpenAI-compatible server (Ollama, vLLM, LiteLLM, Hermes, OpenClaw)
 ./bin/sparklive bridge --kind openai --base-url http://127.0.0.1:11434/v1 --model qwen2.5:14b
+
+# Fish Audio Realtime1-Mini Thinker, served by you: it is sent the caller's voice, not a transcript
+./bin/sparklive bridge --kind fish-thinker --base-url http://127.0.0.1:8003/v1
 
 # A local Claude Code or Codex session
 ./bin/sparklive bridge --kind claude-code
