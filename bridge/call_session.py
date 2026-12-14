@@ -46,6 +46,9 @@ from .embodiment import (
 )
 
 
+UNTRANSCRIBED = "(spoke aloud; no transcript was made)"  # a heard turn's place in the history, with no ears
+
+
 def pcm16k_to_wav(pcm_bytes: bytes, sample_rate: int = 16000) -> bytes:
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wf:
@@ -163,6 +166,10 @@ class VoiceCallBridge:
                 "entity": os.environ.get("SPARKLIVE_ENTITY", ""),
                 "enable_vision_perception": True,
                 "enable_sparkscore_tone": True,
+                # A mind that listens (fish-thinker) answers only sound the ears found words in. English
+                # ears find none in other languages: turn this off for a caller who speaks one.
+                "thinker_speech_gate": os.environ.get("SPARKLIVE_THINKER_SPEECH_GATE", "1").strip().lower()
+                not in ("0", "false", "no", "off"),
             }
         )
         self.adapter: BotAdapter = create_adapter_from_config(
@@ -527,45 +534,97 @@ class VoiceCallBridge:
             prosody_obs = None
             user_text = text.strip()
 
-            if audio_wav and not user_text:
+            # The avatar on the call decides who answers, and so whether the answer needs a transcript first.
+            entity = await self._resolve_entity()
+            await self._sync_mind(entity)
+            adapter = self.adapter
+            hears = bool(audio_wav and not user_text and adapter.hears_audio)
+            delivery_hint = social_note = mirror_reg = ""
+
+            async def _transcribe() -> str | None:
+                """The words of the utterance, or None when the ears failed. Sets the prosody it came with."""
+                nonlocal prosody_obs
+                async with http.post(
+                    f"{self.engine_url}/v1/audio/transcriptions",
+                    data=audio_wav,
+                    headers={"Content-Type": "audio/wav"},
+                    timeout=aiohttp.ClientTimeout(total=15.0),
+                ) as r:
+                    if r.status != 200:
+                        raise RuntimeError(f"stt_http_{r.status}: {(await r.text())[:160]}")
+                    stt = await r.json()
+                heard = str(stt.get("text") or "").strip()
+                if isinstance(stt.get("prosody"), dict):
+                    prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=heard, update_baseline=True)
+                return heard
+
+            async def _heard(words: str) -> None:
+                nonlocal delivery_hint, social_note, mirror_reg
+                delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
+                social_note = self.embodiment.format_bot_context_note(prosody_obs)
+                mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
+                await self.broadcast(
+                    {
+                        "type": "user.transcript",
+                        "text": words,
+                        "delivery_hint": delivery_hint,
+                        "prosody": prosody_obs.metrics if prosody_obs else None,
+                    }
+                )
+
+            if audio_wav and not user_text and not hears:
                 try:
-                    async with http.post(
-                        f"{self.engine_url}/v1/audio/transcriptions",
-                        data=audio_wav,
-                        headers={"Content-Type": "audio/wav"},
-                        timeout=aiohttp.ClientTimeout(total=15.0),
-                    ) as r:
-                        if r.status != 200:
-                            err = await r.text()
-                            await self.broadcast({"type": "call.error", "error": f"STT failed: {err[:160]}"})
-                            return {"ok": False, "error": f"stt_http_{r.status}"}
-                        stt = await r.json()
-                    user_text = str(stt.get("text") or "").strip()
-                    if isinstance(stt.get("prosody"), dict):
-                        prosody_obs = self.embodiment.prosody.observe(stt["prosody"], text=user_text, update_baseline=True)
+                    user_text = await _transcribe() or ""
+                except RuntimeError as exc:
+                    code, _, detail = str(exc).partition(": ")
+                    await self.broadcast({"type": "call.error", "error": f"STT failed: {detail}"})
+                    return {"ok": False, "error": code}
                 except Exception as exc:
                     await self.broadcast({"type": "call.error", "error": f"STT error: {exc}"})
                     return {"ok": False, "error": str(exc)}
 
-            if not user_text or cancel_ev.is_set():
+            if cancel_ev.is_set() or not (user_text or hears):
                 return {"ok": True, "skipped": "empty_or_cancelled"}
 
-            delivery_hint = self.embodiment.format_delivery_hint(prosody_obs)
-            social_note = self.embodiment.format_bot_context_note(prosody_obs)
-            mirror_reg = self.embodiment.mirror_register_bias(prosody_obs)
-            await self.broadcast(
-                {
-                    "type": "user.transcript",
-                    "text": user_text,
-                    "delivery_hint": delivery_hint,
-                    "prosody": prosody_obs.metrics if prosody_obs else None,
-                }
-            )
+            ears_task: asyncio.Task | None = None
+            if hears:
+                # A mind that listens is sent the voice itself, now. The ears still run beside it: for the
+                # caption, the tone of the reply, the history, and to tell speech from a cough.
+                async def _listen() -> str | None:
+                    try:
+                        words = await _transcribe()
+                    except asyncio.CancelledError:
+                        raise
+                    except Exception:
+                        return None  # no ears on this box, or they failed: the mind heard it all the same
+                    if words:
+                        await _heard(words)
+                    return words
 
-            # Opportunistic SparkScore voiceTone in parallel with bot startup
-            tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
-            entity = await self._resolve_entity()
-            await self._sync_mind(entity)
+                async def _tone_once_heard() -> str:
+                    words = await asyncio.shield(ears_task)
+                    return await self._ask_sparkscore_voice_tone(words, delivery_hint) if words else ""
+
+                ears_task = asyncio.create_task(_listen())
+                tone_task = asyncio.create_task(_tone_once_heard())
+            else:
+                await _heard(user_text)
+                # Opportunistic SparkScore voiceTone in parallel with bot startup
+                tone_task = asyncio.create_task(self._ask_sparkscore_voice_tone(user_text, delivery_hint))
+
+            no_speech = False
+
+            async def _was_speech() -> bool:
+                """Asked before the reply's first word is shown or said: ears that found no words heard a noise."""
+                nonlocal no_speech
+                if ears_task is None or not self.config.get("thinker_speech_gate", True):
+                    return True
+                try:
+                    words = await asyncio.wait_for(asyncio.shield(ears_task), timeout=1.5)
+                except Exception:
+                    return True
+                no_speech = words == ""
+                return not no_speech
 
             snap_b64 = None
             if attach_camera and self._latest_cam_b64 and (time.time() - self._latest_cam_at) <= 15.0:
@@ -580,7 +639,7 @@ class VoiceCallBridge:
 
             async def _speak_segment(seg_text: str, *, tone_override: str = "") -> None:
                 nonlocal seg_idx, knee_tone, said
-                if cancel_ev.is_set() or not seg_text.strip():
+                if cancel_ev.is_set() or no_speech or not seg_text.strip():
                     return
                 if seg_idx == 0 and not knee_tone:
                     try:
@@ -624,17 +683,20 @@ class VoiceCallBridge:
 
             try:
                 # an agent of your own is told each turn who it speaks as: the same session may serve other avatars
-                identity = self.config.get("identity") if self.adapter is self.agent_ws else ""
-                async for ev in self.adapter.stream_turn(
+                identity = self.config.get("identity") if adapter is self.agent_ws else ""
+                async for ev in adapter.stream_turn(
                     user_text,
                     system_hint="\n\n".join(part for part in (identity, social_note) if part),
                     history=self.history,
                     snapshot_b64=snap_b64,
                     cancel_event=cancel_ev,
+                    **({"audio_wav": audio_wav} if hears else {}),
                 ):
-                    if cancel_ev.is_set():
+                    if cancel_ev.is_set() or no_speech:
                         break
                     if ev.kind == "text_delta" and ev.text:
+                        if not full_reply_parts and not await _was_speech():
+                            break  # nothing was shown or said: the turn never happened
                         full_reply_parts.append(ev.text)
                         if ev.tone:
                             explicit_tone = ev.tone
@@ -683,12 +745,22 @@ class VoiceCallBridge:
                 if not cancel_ev.is_set():
                     for seg in splitter.flush():
                         await _speak_segment(seg, tone_override=explicit_tone)
+                if ears_task is not None and not cancel_ev.is_set() and not no_speech:
+                    try:  # the caption and the history want the words; the reply did not wait for them
+                        user_text = await asyncio.wait_for(asyncio.shield(ears_task), timeout=3.0) or ""
+                    except Exception:
+                        user_text = ""
             except asyncio.CancelledError:
                 return {"ok": True, "cancelled": True}
             finally:
-                if not tone_task.done():
-                    tone_task.cancel()
+                for task in (tone_task, ears_task):
+                    if task is not None and not task.done():
+                        task.cancel()
 
+            if no_speech:
+                return {"ok": True, "skipped": "no_speech"}
+            if hears and not user_text:
+                user_text = UNTRANSCRIBED
             reply_text = "".join(full_reply_parts).strip()
             if reply_text and not cancel_ev.is_set():
                 self.history.append({"role": "user", "content": user_text})

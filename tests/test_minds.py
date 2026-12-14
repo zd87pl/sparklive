@@ -155,7 +155,7 @@ class MindStoreUnitTests(unittest.TestCase):
         ids = [p["id"] for p in PROVIDERS]
         self.assertEqual(len(ids), len(set(ids)))
         for p in PROVIDERS:
-            self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter", "agent-ws"))
+            self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter", "agent-ws", "fish-thinker"))
             self.assertTrue(p["label"])
             if p["kind"] == "agent-ws":  # an agent of your own is attached, not called: no address, key or model
                 self.assertIn(p["attach"], ("claude", "codex"))

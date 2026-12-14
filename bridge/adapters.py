@@ -6,6 +6,8 @@ Every adapter supports true token-by-token streaming AND instant mid-turn cancel
   - `OpenAISSEAdapter`: OpenAI-compatible `/v1/chat/completions` SSE
     (Hermes, OpenClaw, Ollama, vLLM, LiteLLM, OpenAI, or Glitter's local LLM)
   - `AnthropicSSEAdapter`: Direct Anthropic `/v1/messages` SSE
+  - `FishThinkerAdapter`: Fish Audio Realtime1-Mini Thinker, a speech-in, text-out model that is sent
+    the caller's own voice (`input_audio` WAV parts) in place of a transcript
   - `ClaudeCodeAdapter`: Persistent bidirectional `claude --input-format stream-json --output-format stream-json`
   - `CodexAdapter`: Streaming `codex exec --json` adapter with instant subprocess cancel
   - `AgentWSAdapter`: Thin 5-event bidirectional WebSocket hub (`/ws/agent`) for custom personal bots
@@ -15,12 +17,15 @@ Every adapter supports true token-by-token streaming AND instant mid-turn cancel
 from __future__ import annotations
 
 import asyncio
+import base64
 from dataclasses import dataclass, field
+import io
 import json
 import os
 import shlex
 import uuid
 from typing import Any, AsyncIterator
+import wave
 
 try:
     import aiohttp  # type: ignore[import-not-found]
@@ -51,6 +56,9 @@ class BotEvent:
 
 class BotAdapter:
     name: str = "base"
+    # True for a model that listens: `stream_turn` then also takes `audio_wav`, the caller's utterance
+    # as a WAV, and the bridge sends it that in place of waiting for a transcript.
+    hears_audio: bool = False
 
     async def stream_turn(
         self,
@@ -218,6 +226,268 @@ class OpenAISSEAdapter(BotAdapter):
             raise
         except Exception as exc:
             yield BotEvent(kind="error", error=str(exc))
+
+
+THINKER_MODEL = "fishaudio/realtime1-mini-thinker"
+THINKER_URL = "http://127.0.0.1:8003/v1"  # where SGLang-Omni's cookbook serves the Thinker
+THINKER_TEMPERATURE = 0.6  # the model card's setting for live calls
+THINKER_THINKING_TOKENS = 1024  # room to reason in, over the reply's own, when thinking is on
+THINKER_RATE = 16000  # what its audio frontend takes
+
+
+def wav_as_16k_mono(wav: bytes) -> bytes:
+    """A WAV as the Thinker's frontend takes it: 16 kHz, mono, 16-bit. The bridge's own utterances
+    already are, and pass untouched; a recording posted by a client may not be."""
+    try:
+        with wave.open(io.BytesIO(wav), "rb") as src:
+            channels, width, rate = src.getnchannels(), src.getsampwidth(), src.getframerate()
+            frames = src.readframes(src.getnframes())
+    except (wave.Error, EOFError) as exc:
+        raise ValueError(f"not a PCM WAV recording: {exc}") from None
+    if (channels, width, rate) == (1, 2, THINKER_RATE):
+        return wav
+    if width not in (1, 2, 4) or channels < 1 or rate <= 0:
+        raise ValueError(f"unsupported WAV: {width * 8}-bit, {channels} channels, {rate} Hz")
+    import numpy as np  # the gateway's own dependency; only an odd recording comes this far
+
+    if width == 1:
+        pcm = (np.frombuffer(frames, dtype=np.uint8).astype(np.float64) - 128.0) / 128.0
+    else:
+        pcm = np.frombuffer(frames, dtype="<i2" if width == 2 else "<i4").astype(np.float64) / float(1 << (width * 8 - 1))
+    pcm = pcm[: len(pcm) - len(pcm) % channels].reshape(-1, channels).mean(axis=1)
+    if rate != THINKER_RATE and len(pcm):
+        if rate > THINKER_RATE:  # a windowed-sinc low-pass first, so nothing above 8 kHz folds back
+            taps = 8 * int(round(rate / THINKER_RATE)) * 2 + 1
+            n = np.arange(taps) - (taps - 1) / 2
+            kernel = np.sinc(n * THINKER_RATE / rate) * np.hamming(taps)
+            pcm = np.convolve(pcm, kernel / kernel.sum(), mode="same")
+        out_len = max(1, int(round(len(pcm) * THINKER_RATE / rate)))
+        pcm = np.interp(np.arange(out_len) * (rate / THINKER_RATE), np.arange(len(pcm)), pcm)
+    out = io.BytesIO()
+    with wave.open(out, "wb") as dst:
+        dst.setnchannels(1)
+        dst.setsampwidth(2)
+        dst.setframerate(THINKER_RATE)
+        dst.writeframes((np.clip(pcm, -1.0, 1.0) * 32767.0).astype("<i2").tobytes())
+    return out.getvalue()
+
+
+class SpokenTextFilter:
+    """What of a Thinker's output is said aloud: not `<think>…</think>`, not `<tool_call>…</tool_call>`.
+
+    Text is passed on as it arrives; only a tail that could be the start of a tag is held back.
+    `thinking=True` is for a turn asked to reason: its chat template then opens the `<think>` block
+    itself, so the output begins inside one, and nothing is said until `</think>` closes it.
+    """
+
+    _BLOCKS = (("<think>", "</think>"), ("<tool_call>", "</tool_call>"))
+
+    def __init__(self, *, thinking: bool = False) -> None:
+        self._buf = ""
+        self._closer = "</think>" if thinking else ""
+        self._opened_by_template = thinking
+        self._trim = True  # no space before the first word, or after a block
+        self.thought = False  # a `<think>` block was seen through to its end
+        self.tool_calls = 0
+
+    @property
+    def waiting_to_speak(self) -> bool:
+        """Still inside the reasoning the template opened: nothing heard yet is known to be the reply."""
+        return self._opened_by_template
+
+    def reasoning_is_apart(self) -> str:
+        """The server sends reasoning on its own channel, so what was held as thought is the reply."""
+        if not self._opened_by_template:
+            return ""
+        self._closer, self._opened_by_template = "", False
+        return self.push("")
+
+    def push(self, piece: str) -> str:
+        self._buf += piece
+        out: list[str] = []
+        while self._buf:
+            if self._closer:
+                end = self._buf.find(self._closer)
+                if end < 0:
+                    keep = len(self._closer) - 1  # the closing tag may arrive split across pieces
+                    self._buf = self._buf[-keep:] if keep else ""
+                    break
+                if self._closer == "</think>":
+                    self.thought = True
+                else:
+                    self.tool_calls += 1
+                self._buf = self._buf[end + len(self._closer):]
+                self._closer, self._opened_by_template, self._trim = "", False, True
+                continue
+            if self._trim:
+                self._buf = self._buf.lstrip()
+                if not self._buf:
+                    break
+            lt = self._buf.find("<")
+            if lt < 0:
+                out.append(self._buf)
+                self._buf, self._trim = "", False
+                break
+            if lt:
+                out.append(self._buf[:lt])
+                self._buf, self._trim = self._buf[lt:], False
+            opened = next((pair for pair in self._BLOCKS if self._buf.startswith(pair[0])), None)
+            if opened:
+                self._buf, self._closer = self._buf[len(opened[0]):], opened[1]
+            elif any(tag.startswith(self._buf) for tag, _ in self._BLOCKS):
+                break  # could yet be a tag: wait for the rest
+            else:
+                out.append("<")
+                self._buf, self._trim = self._buf[1:], False
+        return "".join(out)
+
+    def flush(self) -> str:
+        """The end of the stream: a held tail that never became a tag was text. An unclosed block is not."""
+        tail, self._buf = ("" if self._closer else self._buf), ""
+        return tail
+
+
+class FishThinkerAdapter(OpenAISSEAdapter):
+    """Fish Audio Realtime1-Mini Thinker: speech in, text out.
+
+    The caller's utterance goes to the model as it was spoken, a whole-utterance `input_audio` WAV
+    part on `/v1/chat/completions` (how SGLang-Omni serves the Thinker), so it hears tone and
+    hesitation that a transcript drops. Its words come back as text, for the avatar's own voice.
+    Earlier turns are sent as text. Reasoning is off unless asked for, as in the served voice
+    profile: a caller should hear a reply before they speak again.
+    """
+
+    name = "fish-thinker"
+    hears_audio = True
+
+    def __init__(
+        self,
+        base_url: str = THINKER_URL,
+        model: str = THINKER_MODEL,
+        api_key: str = "",
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        temperature: float = THINKER_TEMPERATURE,
+        max_tokens: int = 256,
+        thinking: bool = False,
+    ) -> None:
+        super().__init__(base_url=base_url, model=model, api_key=api_key, system_prompt=system_prompt,
+                         temperature=temperature, max_tokens=max_tokens)
+        self.thinking = bool(thinking)
+
+    def _payload(self, messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
+        return {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "top_p": 0.9,
+            "max_tokens": self.max_tokens + (THINKER_THINKING_TOKENS if self.thinking else 0),
+            "stream": stream,
+            "chat_template_kwargs": {"enable_thinking": self.thinking},
+        }
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+        audio_wav: bytes | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        sys_text = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        for turn in (history or [])[-12:]:
+            if turn.get("role") in ("user", "assistant") and turn.get("content"):
+                messages.append({"role": turn["role"], "content": turn["content"]})
+        if audio_wav:
+            try:
+                wav = wav_as_16k_mono(audio_wav)
+            except ValueError as exc:
+                yield BotEvent(kind="error", error=str(exc))
+                return
+            messages.append({"role": "user", "content": [
+                {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode("ascii"), "format": "wav"}},
+            ]})
+        elif user_text.strip():
+            messages.append({"role": "user", "content": user_text})
+        else:
+            yield BotEvent(kind="turn_end")
+            return
+
+        headers = {"Content-Type": "application/json", **self.extra_headers}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        spoken = SpokenTextFilter(thinking=self.thinking)
+        said = False
+        cut_short = False
+        http = await self._http()
+        try:
+            resp = await http.post(self._endpoint(), json=self._payload(messages, stream=True), headers=headers)
+            if resp.status in (400, 422):
+                # A server that answers whole replies only refuses `stream`; one that refuses the turn
+                # itself refuses it again, and that second answer is the one reported.
+                resp.release()
+                resp = await http.post(self._endpoint(), json=self._payload(messages, stream=False), headers=headers)
+            async with resp:
+                if resp.status != 200:
+                    err_body = (await resp.text())[:300]
+                    yield BotEvent(kind="error", error=f"upstream HTTP {resp.status}: {err_body}")
+                    return
+                if "event-stream" not in (resp.content_type or "").lower():
+                    data = await resp.json(content_type=None)
+                    choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
+                    message = choice.get("message") or {}
+                    if message.get("reasoning_content"):
+                        spoken.reasoning_is_apart()
+                    content = message.get("content")
+                    text = (spoken.push(content if isinstance(content, str) else "") + spoken.flush()).strip()
+                    cut_short = choice.get("finish_reason") == "length"
+                    if text:
+                        said = True
+                        yield BotEvent(kind="text_delta", text=text)
+                else:
+                    async for raw_line in resp.content:
+                        if cancel_event and cancel_event.is_set():
+                            return
+                        line = raw_line.decode("utf-8", errors="replace").strip()
+                        if not line.startswith("data:"):
+                            continue
+                        data_str = line[5:].strip()
+                        if data_str == "[DONE]":
+                            break
+                        try:
+                            chunk = json.loads(data_str)
+                        except json.JSONDecodeError:
+                            continue
+                        if not isinstance(chunk, dict):
+                            continue
+                        if chunk.get("error"):
+                            err = chunk["error"]
+                            yield BotEvent(kind="error", error=str(err.get("message") if isinstance(err, dict) else err))
+                            return
+                        choice = (chunk.get("choices") or [{}])[0]
+                        delta = choice.get("delta") or {}
+                        cut_short = cut_short or choice.get("finish_reason") == "length"
+                        text = spoken.reasoning_is_apart() if delta.get("reasoning_content") else ""
+                        content = delta.get("content")
+                        if isinstance(content, str) and content:
+                            text += spoken.push(content)
+                        if text:
+                            said = True
+                            yield BotEvent(kind="text_delta", text=text)
+                    tail = spoken.flush()
+                    if tail.strip():
+                        said = True
+                        yield BotEvent(kind="text_delta", text=tail)
+            if not said and (spoken.waiting_to_speak or cut_short):
+                yield BotEvent(kind="error", error="The Thinker ran out of room before it said anything. Give it more tokens, or turn its thinking off.")
+                return
+            yield BotEvent(kind="turn_end", meta={"thought": spoken.thought, "tool_calls": spoken.tool_calls})
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc) or exc.__class__.__name__)
 
 
 class AnthropicSSEAdapter(BotAdapter):
@@ -733,6 +1003,7 @@ def _configured_key(cfg: dict[str, Any], usual_env: str) -> str:
     return os.environ.get(str(cfg.get("api_key_env") or usual_env), "")
 
 
+THINKER_KINDS = ("fish-thinker", "fish_thinker", "thinker", "realtime1-mini-thinker")
 LOCAL_KINDS = ("local", "local-glitter", "local_glitter", "glitter")  # the language model on this box
 
 
@@ -756,6 +1027,19 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             system_prompt=sys_prompt,
             temperature=float(cfg.get("temperature", 0.7)),
             max_tokens=int(cfg.get("max_tokens", 256)),
+        )
+    if kind in THINKER_KINDS:
+        thinking = cfg["thinking"] if "thinking" in cfg else os.environ.get("SPARKLIVE_THINKER_THINKING", "")
+        model = str(cfg.get("model") or "").strip()
+        return FishThinkerAdapter(
+            base_url=str(cfg.get("base_url") or THINKER_URL),
+            model=model if model not in ("", "default") else THINKER_MODEL,  # "default" is the bridge's own unset
+            # its own key or none: the bridge's usual `api_key_env` names another provider's
+            api_key=str(cfg["api_key"] or "") if "api_key" in cfg else os.environ.get("FISH_THINKER_API_KEY", ""),
+            system_prompt=sys_prompt,
+            temperature=float(cfg.get("temperature", THINKER_TEMPERATURE)),
+            max_tokens=int(cfg.get("max_tokens", 256)),
+            thinking=str(thinking).strip().lower() in ("1", "true", "yes", "on"),
         )
     if kind in ("anthropic", "claude", "claude-api", "claude_api"):
         api_key = _configured_key(cfg, "ANTHROPIC_API_KEY")

@@ -18,6 +18,7 @@ A reply is spoken in one voice from its first sentence to its last. The bridge p
 The quickest route needs no command line. Open the studio, and in the **Mind** panel pick a brain for the avatar:
 
 - **Direct model**: This Spark, Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls.
+- **A model that listens**: Fish Audio Realtime1-Mini Thinker. See section 9.
 - **Enntity Runtime**: see section 8.
 
 Each avatar keeps its own mind, and the bridge switches minds when you call a different avatar. Avatars with no saved mind use the bridge configuration described in the sections below. The same settings are available over HTTP at `/v1/mind/*` (see `docs/API.md`).
@@ -175,3 +176,41 @@ Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect on
 3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
 
 When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.
+
+---
+
+## 9. Fish Audio Realtime1-Mini Thinker (a Mind That Listens)
+
+[`fishaudio/realtime1-mini-thinker`](https://huggingface.co/fishaudio/realtime1-mini-thinker) is a speech-in, text-out model: it takes the caller's audio and answers in text. Every other mind here reads a transcript. This one is sent the utterance itself, so it hears tone, hesitation and emphasis, and the avatar says its words in its own Drama 3 voice.
+
+**You serve the model; SparkLive calls it.** It is 35B parameters (72 GB of weights), needs its own runtime and is not one of SparkLive's packs: nothing here downloads or loads it. Serve it with [SGLang-Omni](https://sgl-project.github.io/sglang-omni/cookbook/fishaudio_realtime1_mini.html), whose cookbook starts the Thinker on port `8003`. Only that one service is needed: SparkLive brings its own turn-taking and voice, so the cookbook's session server and S2-Pro are not used.
+
+```bash
+# The whole bridge
+./bin/sparklive bridge --kind fish-thinker --base-url http://<gpu-box>:8003/v1
+
+# Or per avatar: Mind panel, Provider "Fish Audio Realtime1-Mini Thinker", and the same address
+```
+
+What happens in a turn:
+
+1. The bridge's VAD closes the utterance (16 kHz mono, at most 20 s, which is also the model's audio window).
+2. It goes to the Thinker at once, as one `input_audio` WAV part on `POST /v1/chat/completions`. Earlier turns go as text.
+3. Parakeet transcribes the same audio beside it. The reply does not wait for that: the transcript is for the caption (`user.transcript`), the history, and the tone of the reply.
+4. The Thinker's text streams into the same sentence splitter and voice as any other mind. `<think>` and `<tool_call>` blocks are never spoken. Barge-in works as it does everywhere.
+
+Settings (the gateway's environment, or `POST /v1/bridge/config`):
+
+| Setting | Default | What it does |
+|---|---|---|
+| `SPARKLIVE_THINKER_THINKING` / `thinking` | off | Lets the model reason before each reply, with 1,024 tokens of room on top of the reply's own. Off matches SGLang-Omni's voice profile: the first word comes sooner. |
+| `SPARKLIVE_THINKER_SPEECH_GATE` / `thinker_speech_gate` | on | A sound Parakeet finds no words in (a cough, a door) is not answered. Parakeet reads English only, so turn this off for a caller who speaks Chinese, the Thinker's other language. |
+| `FISH_THINKER_API_KEY` | none | Sent as a bearer token if your server asks for one. A key saved in the Mind panel goes only to the address it was saved for. |
+
+Limits to know:
+
+- **Turn by turn, not full duplex.** Fish Audio's own product pairs the Thinker with its ATD turn detector for 320 ms turn-taking. Here turns end on the bridge's 550 ms of silence.
+- **No tools.** The bridge offers the model none, and drops any tool call it writes.
+- **No camera.** `attach_camera` is ignored for this mind.
+- **License.** Fish Audio Community License 1.1: free for research and non-commercial use, and for commercial use while annual revenue is under USD 500,000. A hosted service needs a written license from Fish Audio whatever the revenue.
+- **Tested against the documented protocol, not the weights.** The adapter follows SGLang-Omni's description of the Thinker's endpoint and is covered by tests against a stand-in server. No box here has run the 35B model.

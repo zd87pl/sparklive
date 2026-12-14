@@ -3,7 +3,8 @@
 
 A mind is either:
   - "direct": one streaming call per turn to any OpenAI-compatible or Anthropic endpoint
-    (cloud or local). The avatar knows its name and manner and nothing else. An agent of your own
+    (cloud or local). The avatar knows its name and manner and nothing else. One provider listens:
+    Fish Audio's Realtime1-Mini Thinker is sent the caller's voice itself, not a transcript. An agent of your own
     (Claude Code, Codex) is chosen the same way: it is attached on `/ws/agent` from where it is
     signed in (`sparklive attach`), told the avatar's name and manner, and keeps all else it has.
   - "runtime": turns are handed to an Enntity Runtime connected on `/ws/agent`, which brings
@@ -23,7 +24,15 @@ from typing import Any
 
 from aiohttp import web
 
-from .adapters import DEFAULT_VOICE_SYSTEM_PROMPT, LOCAL_KINDS, create_adapter_from_config
+from .adapters import (
+    DEFAULT_VOICE_SYSTEM_PROMPT,
+    LOCAL_KINDS,
+    THINKER_KINDS,
+    THINKER_MODEL,
+    THINKER_TEMPERATURE,
+    THINKER_URL,
+    create_adapter_from_config,
+)
 from .enntity_runtime import TOKEN_ENV, runtime_command_from_env
 
 try:
@@ -56,6 +65,13 @@ PROVIDERS: list[dict[str, Any]] = [
     {"id": "custom", "label": "Any OpenAI-compatible endpoint", "kind": "openai", "base_url": "",
      "key_env": "SPARKLIVE_BOT_API_KEY", "needs_key": False, "default_model": "",
      "note": "vLLM, LLooM, LiteLLM, Hermes, OpenClaw or your own server."},
+    # A model that listens: it is sent the caller's voice itself, and the avatar speaks its words.
+    {"id": "fish-thinker", "label": "Fish Audio Realtime1-Mini Thinker", "kind": "fish-thinker", "base_url": THINKER_URL,
+     "key_env": "FISH_THINKER_API_KEY", "needs_key": False, "default_model": THINKER_MODEL, "temperature": THINKER_TEMPERATURE,
+     "endpoint": True, "listens": True,
+     "note": "Hears your voice itself, not a transcript of it. You serve the model (SGLang-Omni, 35B, its own GPU) and "
+             "give its address here. Fish Audio Community License: non-commercial, or commercial under USD 500,000 a year; "
+             "a hosted service needs Fish Audio's written license."},
     # Agents of your own. `attach` is the bot `sparklive attach` is given; the id is the name it reports back.
     *({"id": bot_id, "label": label, "kind": AGENT_KIND, "attach": bot, "base_url": "", "key_env": "", "needs_key": False,
        "default_model": "", "note": f"It answers as itself, with everything it has where it runs: tools, connectors and "
@@ -126,6 +142,13 @@ def _api_root(base_url: str) -> str:
     return base_url if base_url.endswith("/v1") else f"{base_url}/v1"
 
 
+def _same_number(value: Any, other: float) -> bool:
+    try:
+        return abs(float(value) - other) < 1e-9
+    except (TypeError, ValueError):
+        return False
+
+
 class MindStore:
     """Minds in `<state>/minds.json`; provider keys apart in `<state>/secrets.json` (owner-only)."""
 
@@ -177,6 +200,7 @@ class MindStore:
         incoming = patch.get("brain") or {}
         if not isinstance(incoming, dict):
             raise ValueError("brain must be an object")
+        provider_before = str(brain.get("provider") or "local").strip().lower()
         provider_changed = "provider" in incoming and incoming["provider"] != brain.get("provider")
         brain.update({k: v for k, v in incoming.items() if v is not None})
         mode = str(brain.get("mode") or "direct").strip().lower()
@@ -190,6 +214,10 @@ class MindStore:
             brain["model"] = ""
         if provider_changed and "base_url" not in incoming:
             brain["base_url"] = ""
+        # A temperature nobody chose follows the provider: one left at the last provider's usual moves to this one's.
+        usual_before = (_PROVIDER_BY_ID.get(provider_before) or {}).get("temperature", 0.7)
+        if "temperature" not in brain or (provider_changed and _same_number(brain["temperature"], usual_before)):
+            brain["temperature"] = preset.get("temperature", 0.7)
         attached = preset["kind"] == AGENT_KIND  # an agent has no address or model here: it calls in
         clean = {
             "mode": mode,
@@ -302,7 +330,7 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
         "model": brain.get("model") or preset["default_model"],
         "api_key": store.key_for(preset["id"], brain.get("base_url") or ""),
         "system_prompt": compose_system_prompt(mind),
-        "temperature": brain.get("temperature", 0.7),
+        "temperature": brain.get("temperature", preset.get("temperature", 0.7)),
         "max_tokens": brain.get("max_tokens", 220),
     }
 
@@ -483,7 +511,9 @@ def mount_mind_routes(app: web.Application, *, bridge: Any, store: MindStore) ->
             return web.json_response({"ok": False, "error": str(exc) or exc.__class__.__name__, "models": []})
         rows = data.get("data") if isinstance(data, dict) else data
         ids = [str(m.get("id") or m.get("name") or "") for m in (rows or []) if isinstance(m, dict) and _talks(m)]
-        return web.json_response({"ok": True, "models": [i for i in ids if i and not _NOT_CHAT.search(i)]})
+        # a Thinker's server lists the Thinker, whose own name ("realtime1") reads like a model that does not chat
+        chats = (lambda i: True) if preset["kind"] in THINKER_KINDS else (lambda i: not _NOT_CHAT.search(i))
+        return web.json_response({"ok": True, "models": [i for i in ids if i and chats(i)]})
 
     app.router.add_get("/v1/mind/providers", providers)
     app.router.add_get("/v1/mind/models", list_models)
