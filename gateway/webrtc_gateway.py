@@ -1480,6 +1480,8 @@ def _find_entity_portrait_path(repo_root: Path, entity: str) -> Path | None:
         base: list[Path] = [
             root / f"{slug}-avatar" / "identity" / "home.png",
             root / f"{slug}-avatar" / "identity" / "home.jpg",
+            root / slug / "portrait.png",
+            root / slug / "portrait.jpg",
             root / "sparklive" / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
             root / "avatars" / f"{slug}-avatar" / "identity" / "home.png",
             root / f"{slug}_expr" / "home.png",
@@ -2309,6 +2311,21 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     app.router.add_delete("/v1/live/overlay", live_overlay_clear)
     app.router.add_get("/ws/stream", ws_stream)
     app.router.add_post("/offer", offer)
+    def _make_proxy_get(dst: str):
+        async def _handler(req: web.Request):
+            return await proxy_get(req, dst)
+        return _handler
+
+    def _make_proxy_post(dst: str):
+        async def _handler(req: web.Request):
+            return await proxy_post(req, dst)
+        return _handler
+
+    def _make_proxy_images(dst: str):
+        async def _handler(req: web.Request):
+            return await proxy_images(req, dst)
+        return _handler
+
     for gpath in (
         "/v1/models",
         "/v1/limits",
@@ -2320,7 +2337,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         "/v1/live/motion_clips",
         "/v1/live/ltx_prompts",
     ):
-        app.router.add_get(gpath, lambda req, d=gpath: proxy_get(req, d))
+        app.router.add_get(gpath, _make_proxy_get(gpath))
     routes = [
         ("/api/speak", "/v1/live/speak"),
         ("/api/preset", "/v1/live/preset"),
@@ -2367,9 +2384,9 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         ("/v1/live/mode", "/v1/live/mode"),
     ]
     for src, dst in routes:
-        app.router.add_post(src, lambda req, d=dst: proxy_post(req, d))
-    app.router.add_post("/v1/images/generations", lambda req: proxy_images(req, "/v1/images/generations"))
-    app.router.add_post("/v1/images/edits", lambda req: proxy_images(req, "/v1/images/edits"))
+        app.router.add_post(src, _make_proxy_post(dst))
+    app.router.add_post("/v1/images/generations", _make_proxy_images("/v1/images/generations"))
+    app.router.add_post("/v1/images/edits", _make_proxy_images("/v1/images/edits"))
 
     # Serve embeddable zero-dep browser SDK (`/sdk/web/spark-live.js`)
     repo_root_path = Path(__file__).resolve().parent.parent

@@ -1371,7 +1371,7 @@ async function startCall(slug) {
   setCaption("");
   const client = (S.client = new SparkLiveClient({ url: ORIGIN, entity: slug }));
   wire(client);
-  const show = () => { video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
+  const show = () => { $("figure").classList.add("has"); video.classList.add("on"); setLive("ok", "Live"); countFrames(video); };
   let reached = true;
   try {
     await client.connect(video, { mic: true });

@@ -1,0 +1,82 @@
+{
+  "schema": "enntity.sparklive.receipt.v2",
+  "date": "2026-12-14",
+  "hardware": "Apple M5 Max (applegpu_g17s Metal, 128 GiB unified memory, 107.4 GiB max GPU working set)",
+  "profile": "native-apple-silicon-mlx",
+  "runtime": "sparklive-engine-mlx (mlx 0.32.5, zero PyTorch, zero Docker)",
+  "models_loaded": [
+    {
+      "name": "SoulX-FlashHead-Lite-MLX",
+      "arch": "flashhead-1.3b",
+      "role": "video",
+      "precision": "MLX Metal BF16 (30L WanAudioDiT 4-step compiled + 12L Wav2Vec2-Base + 3D Causal LTX-VAE + GPU CIE Lab match)"
+    },
+    {
+      "name": "mlx-community/Kokoro-82M-bf16",
+      "arch": "kokoro-82m",
+      "role": "tts",
+      "precision": "MLX Metal BF16 (mlx-audio, 6 registers + whisper + inline stage cues, 44.1 kHz PCM)"
+    },
+    {
+      "name": "mlx-community/parakeet-tdt-0.6b-v2",
+      "arch": "parakeet-tdt",
+      "role": "stt",
+      "precision": "MLX Metal BF16 FastConformer-TDT 0.6B + zero-latency CPU prosody"
+    },
+    {
+      "name": "mlx-community/Qwen3-4B-Instruct-2507-4bit",
+      "arch": "qwen3",
+      "role": "llm",
+      "precision": "MLX Metal 4-bit (in-process LocalMLXMind OpenAI SSE + <15 ms barge-in abort)"
+    },
+    {
+      "name": "Enntity/SparkLive-Starter-Mira",
+      "arch": "avatar-motion-bank",
+      "role": "starter_avatar",
+      "precision": "17 bookended 25 fps filmed MP4 clips (4 base idles, 8 mood/warm accents, 5 emotions/gestures) + 6 voice registers"
+    }
+  ],
+  "memory": {
+    "unified_memory_gib": 128.0,
+    "metal_max_working_set_gib": 107.4,
+    "boot_preload_all_s": 3.89
+  },
+  "benchmarks": {
+    "flashhead_1_3b_wav2vec2_8s_context_ms": 9.9,
+    "flashhead_1_3b_4step_24f_chunk_ms_min": 681.4,
+    "flashhead_1_3b_4step_24f_chunk_ms_max": 755.4,
+    "flashhead_1_3b_effective_fps_min": 31.8,
+    "flashhead_1_3b_effective_fps_max": 35.2,
+    "flashhead_1_3b_rt_factor_vs_25fps": 1.35,
+    "flashhead_ltx_vae_anchor_psnr_db": 36.45,
+    "pipelined_speech_chunk0_pull_ms": 8.5,
+    "idle_to_speech_4f_crossfade_step_div_255": 0.89,
+    "speech_to_idle_4f_crossfade_step_div_255": 0.32,
+    "kokoro_82m_warm_1_84s_speech_ms": 53.6,
+    "kokoro_82m_warm_2_81s_speech_ms": 69.3,
+    "kokoro_82m_rt_factor": 34.3,
+    "parakeet_0_6b_warm_in_memory_min_ms": 23.3,
+    "parakeet_0_6b_10s_studio_wav_http_ms": 71.8,
+    "qwen3_4b_4bit_warm_ttft_engine_ms": 39.9,
+    "qwen3_4b_4bit_warm_ttft_http_sse_ms": 42.1,
+    "qwen3_4b_4bit_decode_tok_per_s": 176.5,
+    "qwen2_5_72b_4bit_warm_ttft_ms": 485.1,
+    "qwen2_5_72b_4bit_decode_tok_per_s": 12.0,
+    "barge_in_http_flush_ms": 0.8,
+    "barge_in_llm_interrupt_ms": 15.0,
+    "mind_self_test_end_to_end_ms": 606.0,
+    "audio_underruns": 0
+  },
+  "verifications": {
+    "native_mlx_metal_zero_pytorch_flashhead": true,
+    "starter_mira_17_filmed_25fps_clips": true,
+    "seamless_4frame_idle_speech_crossfades": true,
+    "kokoro_single_speaker_6_register_blends": true,
+    "parakeet_bfloat16_stt_roundtrip_100pct": true,
+    "local_mlx_mind_zero_api_keys_ready": true,
+    "live_browser_webrtc_25fps_zero_console_errors": true,
+    "macos_swiftui_client_clean_build": true,
+    "pytest_suite_passed": 206,
+    "pytest_suite_failed": 0
+  }
+}

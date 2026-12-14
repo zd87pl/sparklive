@@ -21,6 +21,7 @@ clients/mac-reference/.build/
 avatars/
 banks/
 state/
+assets/
 # Intermediate renders; the README uses banner.gif and GitHub's social preview uses social-preview.jpg
 docs/assets/banner.png
 docs/assets/social-preview.png

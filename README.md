@@ -3,9 +3,9 @@
 
 # SparkLive
 
-**Live AI avatars on one NVIDIA DGX Spark (GB10 / SM121): a face that speaks with 25 fps lip-synced video and an expressive voice, listens, and can be interrupted. Everything runs on the box, on the [Glitter](https://github.com/Enntity/glitter) engine.**
+**Live AI avatars running 100% locally — natively on Apple Silicon (`engine_mlx/`, MLX Metal — measured on Apple M5 Max 128 GB) or on one NVIDIA DGX Spark (GB10 / SM121 via [Glitter](https://github.com/Enntity/glitter)): a face that speaks with 25 fps neural lip-synced video and an expressive voice, listens, and can be interrupted.**
 
-SparkLive gives any AI a face and a voice you can call from a browser. Make an avatar in the web studio (a face, a voice, a mind), then talk to it. The mind is your choice: a model on the box, any cloud model with your key, your own agent, or an Enntity Runtime entity.
+SparkLive gives any AI a face and a voice you can call from a browser or the native macOS SwiftUI app. Make an avatar in the web studio (a face, a voice, a mind), then talk to it. The mind is your choice: an on-device MLX or Glitter model, any cloud model with your key, your own agent, or an Enntity Runtime entity.
 
 ## What you get
 
@@ -33,7 +33,29 @@ This is SparkLive 0.4.1. The web studio and the one-command install arrived in 0
 - **No access control.** The gateway and the engine have no authentication and listen on every network interface. Anyone who can reach ports `8790`, `8443` and `8791` can call your avatars, make and change them, and spend the API keys you saved. Keep the box on a network you trust, or put your own authenticated proxy in front.
 - **Keys** you save in the studio are stored on the box in the state folder, in a file only its owner can read. They are never sent back to the browser.
 
-## Quick start
+## Quick start (Apple Silicon — Native MLX / Metal, no Docker)
+
+Runs 100% natively on Apple Silicon Macs (`engine_mlx/`, tested on **Apple M5 Max 128 GB**) with zero Docker, zero CUDA, zero PyTorch, and zero cloud API keys required:
+
+```bash
+# 1. Create a Python 3.12 virtualenv and install the native Apple Silicon MLX stack
+uv venv --python 3.12 .venv
+uv pip install --python .venv/bin/python \
+  aiohttp aiortc av pillow numpy pytest scipy soundfile \
+  mlx mlx-lm mlx-audio parakeet-mlx huggingface-hub \
+  misaki espeakng-loader phonemizer-fork num2words spacy
+.venv/bin/python -m spacy download en_core_web_sm
+
+# 2. Launch the native MLX neural engine (:8791) + WebRTC/WS gateway (:8790)
+#    On first run, automatically fetches Starter Mira (17 filmed 25 fps clips) and MLX weights
+./bin/sparklive local
+```
+
+Open **`http://localhost:8790`** and click **Mira** — she enters a live 25 fps WebRTC call immediately using her on-device `LocalMLXMind` (`Qwen3-4B-Instruct-2507-4bit`, or override with `--llm-model mlx-community/Qwen2.5-72B-Instruct-4bit`), `Kokoro-82M-bf16` neural voice across all 6 expressive registers, `parakeet-tdt-0.6b-v2` Metal speech recognition, 17 filmed 25 fps idle/gesture clips, and **1.3B `SoulX-FlashHead-Lite` native MLX Metal** neural lip-sync & facial mimics (`31.8–35.2 fps`).
+
+---
+
+## Quick start (NVIDIA DGX Spark — Docker + Glitter)
 
 ```bash
 git clone https://github.com/Enntity/sparklive.git && cd sparklive
@@ -154,6 +176,20 @@ cd clients/mac-reference
 swift run SparkLiveMac
 ```
 
+## Measured on one Apple M5 Max (128 GB, Native MLX Metal)
+
+From [`results/m5_max_128gb_native_mlx_receipt.json`](results/m5_max_128gb_native_mlx_receipt.json) (Apple M5 Max `applegpu_g17s`, 128 GiB unified memory / 107.4 GiB Metal working set, `mlx 0.32.5`, five neural subsystems loaded in one native Python process with zero Docker and zero PyTorch).
+
+| What | Measured | Notes |
+|---|---|---|
+| **Boot & warm preload** | **`3.89 s`** | Voice, ears, local mind, 1.3B FlashHead DiT/VAE, and 17 filmed clips warmed on Metal |
+| **Video** (`SoulX-FlashHead-Lite` 1.3B MLX) | **`681–755 ms per 24-frame chunk`** (`31.8–35.2 fps`, **1.35× real time**) | 4-step compiled `MLXWanAudioDiT` + `MLXWav2Vec2` (`9.9 ms`) + `MLXLtxVAE` (`36.45 dB` PSNR) + 4-frame idle↔speech crossfades |
+| **Voice** (`Kokoro-82M-bf16` `mlx-audio`) | **`53.6 ms`** for 1.84 s speech (**34.3× real time**) | Cohesive single-speaker Mira voice across 6 registers + `whisper` + inline cues |
+| **Speech recognition** (`parakeet-tdt-0.6b-v2` MLX) | **`23.3–42.0 ms`** in-memory, **`71.8 ms`** HTTP (10 s studio WAV) | Native `mx.bfloat16` Conformer-TDT + zero-latency CPU prosody |
+| **Local Mind** (`Qwen3-4B-Instruct-2507-4bit` `mlx-lm`) | **`39.9 ms` first token**, **`176.5 tok/s`** | In-process OpenAI SSE (`/v1/chat/completions`), zero API keys (`Qwen2.5-72B-4bit`: `485 ms` TTFT) |
+| **Barge-in interruption** | **`0.8 ms` HTTP flush**, **`<15 ms` LLM abort** | Clears audio/video queues, resets FlashHead motion stream, and cancels active token generation |
+| **Audio underruns / console errors** | **`0` / `0`** | Verified live over WebRTC at 25 fps in browser + `206 passed` automated tests |
+
 ## Measured on one DGX Spark
 
 From the receipts in [`results/`](results/) (GB10, 1 December 2026, the `single-box` profile with six models loaded unless noted).
@@ -180,6 +216,7 @@ The tests run without a GPU or an engine. To change the cards above, edit `docs/
 
 ## Repository layout
 
+- `engine_mlx/`: the native Apple Silicon MLX Metal inference engine (`flashhead.py` 1.3B `SoulX-FlashHead-Lite`, `starter_pack.py` filmed 25 fps `AvatarMotionBank`, `tts.py` `mlx-audio`, `stt.py` `parakeet-mlx`, `local_mind.py` `mlx-lm` SSE, `prosody.py`, `animator.py`, `server.py`).
 - `gateway/webrtc_gateway.py`: the WebRTC and WebSocket media gateway, which also serves the web page and the studio and mind APIs.
 - `bridge/`: the Voice-Call Bridge (`call_session.py`, `embodiment.py`, `adapters.py`), per-avatar minds (`minds.py`), and an optional MCP server for desk presence (`mcp_server.py`).
 - `studio/`: the avatar builder (`builder.py`, `api.py`) and the clips an avatar is filmed with (`motions.py`).

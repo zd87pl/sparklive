@@ -7,7 +7,7 @@ struct SparkLiveMacApp: App {
     var body: some Scene {
         WindowGroup("SparkLive") {
             ContentView()
-                .frame(minWidth: 380, minHeight: 500)
+                .frame(minWidth: 400, minHeight: 560)
         }
         .windowResizability(.contentSize)
     }
@@ -21,6 +21,8 @@ struct ContentView: View {
     @State private var draft = ""
     @State private var floatOnTop = false
 
+    private let moods = ["warm", "curious", "playful", "excited", "soft", "thoughtful"]
+
     var body: some View {
         VStack(spacing: 12) {
             HStack(spacing: 8) {
@@ -29,8 +31,8 @@ struct ContentView: View {
                 TextField("Avatar", text: $entitySlug)
                     .textFieldStyle(.roundedBorder)
                     .frame(width: 90)
-                Button(stream.connected ? "Disconnect" : "Connect") {
-                    if stream.connected {
+                Button(stream.connected || stream.connecting ? "Disconnect" : "Connect") {
+                    if stream.connected || stream.connecting {
                         mic.stop()
                         stream.disconnect()
                     } else {
@@ -41,18 +43,31 @@ struct ContentView: View {
             }
 
             ZStack(alignment: .bottomLeading) {
-                RoundedRectangle(cornerRadius: 16)
+                RoundedRectangle(cornerRadius: 18)
                     .fill(Color.black)
                 if let img = stream.currentFrame {
                     Image(nsImage: img)
                         .resizable()
                         .aspectRatio(contentMode: .fill)
-                        .clipShape(RoundedRectangle(cornerRadius: 16))
+                        .clipShape(RoundedRectangle(cornerRadius: 18))
                 } else {
-                    Text(stream.statusText)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 6) {
+                        Image(systemName: "sparkles")
+                            .font(.system(size: 28))
+                            .foregroundStyle(.secondary)
+                        Text(stream.statusText)
+                            .foregroundStyle(.secondary)
+                    }
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
+
+                RoundedRectangle(cornerRadius: 18)
+                    .strokeBorder(
+                        stream.speaking ? Color.green.opacity(0.85) : (stream.connected ? Color.cyan.opacity(0.35) : Color.white.opacity(0.08)),
+                        lineWidth: stream.speaking ? 2.5 : 1
+                    )
+                    .animation(.easeInOut(duration: 0.2), value: stream.speaking)
+
                 HStack(spacing: 8) {
                     Circle()
                         .fill(stream.speaking ? Color.green : (stream.connected ? Color.cyan : Color.gray))
@@ -60,13 +75,32 @@ struct ContentView: View {
                     Text(stream.speaking ? "Speaking" : stream.statusText)
                         .font(.caption.monospaced())
                         .foregroundStyle(.white)
+                    if stream.connected && stream.fps > 0 {
+                        Text(String(format: "%.0f fps", stream.fps))
+                            .font(.caption2.monospaced())
+                            .foregroundStyle(.white.opacity(0.7))
+                    }
                 }
                 .padding(.horizontal, 10)
                 .padding(.vertical, 5)
                 .background(.ultraThinMaterial, in: Capsule())
                 .padding(10)
             }
-            .frame(width: 360, height: 360)
+            .frame(width: 376, height: 376)
+
+            ScrollView(.horizontal, showsIndicators: false) {
+                HStack(spacing: 6) {
+                    ForEach(moods, id: \.self) { mood in
+                        Button(mood.capitalized) {
+                            stream.setMood(mood)
+                        }
+                        .buttonStyle(.bordered)
+                        .tint(stream.activeMood == mood ? .cyan : .gray)
+                        .controlSize(.small)
+                        .disabled(!stream.connected)
+                    }
+                }
+            }
 
             if !stream.lastTranscript.isEmpty {
                 Text(stream.lastTranscript)
@@ -95,10 +129,13 @@ struct ContentView: View {
                 }
                 .disabled(!stream.connected)
 
+                Spacer()
+
                 Toggle("Float", isOn: $floatOnTop)
                     .toggleStyle(.checkbox)
                     .onChange(of: floatOnTop) { _, pinned in
-                        NSApplication.shared.windows.first?.level = pinned ? .floating : .normal
+                        let win = NSApplication.shared.keyWindow ?? NSApplication.shared.windows.first
+                        win?.level = pinned ? .floating : .normal
                     }
             }
 
