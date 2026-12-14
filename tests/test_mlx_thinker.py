@@ -34,7 +34,9 @@ HAS_MLX = all(importlib.util.find_spec(m) is not None for m in ("mlx", "mlx_lm",
 if HAS_MLX:
     try:
         import mlx.core as mx
-    except Exception:  # installed, but not for this machine
+
+        mx.eval(mx.zeros((1,)))
+    except Exception:  # installed, or Metal device inaccessible in headless sandbox
         HAS_MLX = False
 
 WORDS = ["You", "are", "Nova.", "hi", "Hello.", "What", "time", "is", "it?", "It", "noon.", "system", "user", "assistant", "<", "|im_end|>"]
@@ -318,9 +320,12 @@ class ThinkerOnMLXTests(unittest.TestCase):
         self.assertTrue(text.rstrip().endswith("</think>"), "not asked to think, the reasoning block is already closed")
         thinking, _ = T.build_prompt(self.turn, self.raw_tok, self.encoder, self.meta, thinking=True)
         self.assertEqual(thinking, ids[:-1])
-        embeds = np.asarray(T.prompt_embeddings(self.text, ids, rows, AUDIO_PAD_ID).astype(mx.float32))
+        raw_embeds = T.prompt_embeddings(self.text, ids, rows, AUDIO_PAD_ID)
+        embeds = np.asarray(raw_embeds.astype(mx.float32))
         where = np.flatnonzero(np.asarray(ids) == AUDIO_PAD_ID)
-        self.assertTrue(np.allclose(embeds[where], np.asarray(rows), atol=1e-6))
+        expected_rows = np.asarray(rows.astype(raw_embeds.dtype).astype(mx.float32))
+        self.assertTrue(np.allclose(embeds[where], expected_rows, atol=1e-6))
+        self.assertTrue(np.allclose(embeds[where], np.asarray(rows), rtol=1e-2, atol=2e-3))
         table = np.asarray(self.text.language_model.model.embed_tokens.weight.astype(mx.float32))
         self.assertTrue(np.array_equal(embeds[0], table[ids[0]]))
 
@@ -374,6 +379,33 @@ class ThinkerOnMLXTests(unittest.TestCase):
         self.assertTrue(np.array_equal(np.asarray(rows), np.asarray(self.encoder(T.log_mel(T.pcm_from_wav(self.wav))))), "the ears are never quantized")
         got, want = self.logits(text, encoder, meta, tok), self.logits(self.text, self.encoder, self.meta, self.tok)
         self.assertGreater(float((got * want).sum() / np.linalg.norm(got) / np.linalg.norm(want)), 0.8)
+
+    def test_a_prequantized_fish_omni_folder_with_separate_audio_encoder_loads(self):
+        import shutil
+        import mlx.nn as nn
+
+        converted = Path(self._tmp.name, "q4_src")
+        T.convert(self.fish, converted, bits=4, group_size=64)
+        community = Path(self._tmp.name, "q4_fish_omni")
+        community.mkdir()
+        for name in ("model.safetensors", "tokenizer.json", "tokenizer_config.json", "chat_template.jinja", "LICENSE"):
+            shutil.copy(converted / name, community / name)
+        quant = json.loads((converted / "config.json").read_text())["quantization"]
+        raw_cfg = {**fish_config(), "quantization": quant, "quantization_config": quant}
+        (community / "config.json").write_text(json.dumps(raw_cfg))
+        raw_enc: dict = {}
+        for shard in sorted(self.fish.glob("model-*.safetensors")):
+            raw_enc.update({k: v for k, v in mx.load(str(shard)).items() if k.startswith("audio_encoder.")})
+        mx.save_safetensors(str(community / "audio_encoder.safetensors"), raw_enc)
+
+        self.assertTrue(T.is_thinker_checkpoint(community))
+        text, tok, encoder, meta, _ = T.load_thinker(community)
+        self.assertIsInstance(text.language_model.model.layers[0].mlp.shared_expert.gate_proj, nn.QuantizedLinear)
+        # Router gate stays 8-bit while expert weights are 4-bit, and norms are not shifted +1.0 twice.
+        conv_text, conv_tok, conv_enc, conv_meta, _ = T.load_thinker(converted)
+        self.assertTrue(np.allclose(self.logits(text, encoder, meta, tok), self.logits(conv_text, conv_enc, conv_meta, conv_tok), atol=1e-4))
+        with self.assertRaises(ValueError):
+            T.convert(community, Path(self._tmp.name, "already_quant"))
 
     def test_the_engines_mind_answers_a_voice(self):
         with mock.patch("engine_mlx.local_mind.detect_apple_silicon", return_value={"metal_available": True}):

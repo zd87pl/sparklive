@@ -300,6 +300,8 @@ def cmd_up(args: argparse.Namespace) -> int:
         env["SPARKLIVE_BOT_URL"] = args.bot_url
     if args.bot_model:
         env["SPARKLIVE_BOT_MODEL"] = args.bot_model
+    if getattr(args, "thinking", False):
+        env["SPARKLIVE_THINKER_THINKING"] = "1"
     cmd = _compose("up", "-d")
     if args.dry_run:
         print(f"SPARKLIVE_BUNDLE={bundle} SPARKLIVE_ENTITY={args.entity} " + " ".join(cmd))
@@ -328,6 +330,14 @@ def cmd_local(args: argparse.Namespace) -> int:
 
     llm_url = (args.llm_url or os.environ.get("SPARKLIVE_MLX_LLM_URL", "")).strip()
     llm_model = (args.llm_model or os.environ.get("SPARKLIVE_MLX_LLM_MODEL", "")).strip()
+    if not llm_url and not llm_model:
+        from engine_mlx.thinker import is_thinker_checkpoint
+
+        for cand_name in ("thinker-mlx-4bit", "thinker-mlx-8bit", "thinker"):
+            cand = state_dir / "models" / cand_name
+            if is_thinker_checkpoint(cand) and any(cand.glob("model*.safetensors")):
+                llm_model = str(cand)
+                break
 
     engine_cmd = [
         py,
@@ -384,6 +394,8 @@ def cmd_local(args: argparse.Namespace) -> int:
         env["SPARKLIVE_BOT_URL"] = args.bot_url
     if args.bot_model:
         env["SPARKLIVE_BOT_MODEL"] = args.bot_model
+    if getattr(args, "thinking", False):
+        env["SPARKLIVE_THINKER_THINKING"] = "1"
 
     print(
         f"[sparklive] starting native Apple Silicon neural engine on http://127.0.0.1:{args.engine_port} "
@@ -422,7 +434,10 @@ def cmd_local(args: argparse.Namespace) -> int:
         except Exception:
             time.sleep(0.2)
 
+    hears_audio = bool((engine_health.get("capabilities") or {}).get("llm_hears_audio"))
     mind_label = llm_url or engine_health.get("llm_model") or "LocalMLXMind"
+    if hears_audio:
+        mind_label = f"{mind_label} (hears raw voice audio)"
     print(
         f"\nSparkLive Native (Apple Silicon) is live!\n"
         f"  Open in browser: http://localhost:{args.port}\n"
@@ -572,6 +587,7 @@ def main() -> int:
     p_loc.add_argument("--flashhead-steps", type=int, default=4)
     p_loc.add_argument("--llm-url", default="")
     p_loc.add_argument("--llm-model", default="")
+    p_loc.add_argument("--thinking", action="store_true", help="Enable Thinker chain-of-thought reasoning before spoken replies")
     p_loc.add_argument("--bot-kind", default="")
     p_loc.add_argument("--bot-url", default="")
     p_loc.add_argument("--bot-model", default="")

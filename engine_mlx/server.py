@@ -943,6 +943,26 @@ def create_engine_app(engine: AppleSiliconEngine) -> web.Application:
             }
         )
 
+    async def live_perform(req: web.Request) -> web.Response:
+        data = await req.json() if req.can_read_body else {}
+        mood = _extract_mood_name(data.get("mood"))
+        if mood:
+            engine.mood = mood
+        gesture = str(data.get("gesture") or data.get("clip") or data.get("action") or "").strip()
+        gesture_ok = False
+        if gesture:
+            gesture_ok = engine.current_entity().animator.trigger_gesture(gesture)
+        return web.json_response(
+            {
+                "ok": True,
+                "entity": engine.active_entity,
+                "active_clip": engine.current_entity().animator.active_clip or None,
+                "gesture_accepted": gesture_ok if gesture else True,
+                "seamless_flashhead": True,
+                "scene_gen": 0,
+            }
+        )
+
     async def live_switch(req: web.Request) -> web.Response:
         data = await req.json()
         res = engine.switch_entity(str(data.get("entity") or ""), mood=data.get("mood"))
@@ -1394,6 +1414,7 @@ def create_engine_app(engine: AppleSiliconEngine) -> web.Application:
     app.router.add_post("/v1/live/interrupt", live_barge_in)
     app.router.add_post("/v1/live/direct", live_direct)
     app.router.add_post("/v1/live/gesture", live_direct)
+    app.router.add_post("/v1/live/perform", live_perform)
     app.router.add_post("/v1/live/switch", live_switch)
     app.router.add_post("/v1/live/entity", live_switch)
     app.router.add_post("/v1/live/mode", live_mode)

@@ -311,7 +311,16 @@ def text_config_for_mlx(raw: dict[str, Any]) -> dict[str, Any]:
     text.update(model_type="qwen3_5_moe_text", full_attention_interval=interval, tie_word_embeddings=False, norm_topk_prob=True,
                 rope_parameters={"type": "default", "rope_theta": rope["rope_theta"],
                                  "partial_rotary_factor": rope.get("partial_rotary_factor", 1.0)})
-    return {"model_type": "qwen3_5_moe", "text_config": text, "eos_token_id": raw["eos_token_id"], "pad_token_id": raw["pad_token_id"]}
+    out: dict[str, Any] = {
+        "model_type": "qwen3_5_moe",
+        "text_config": text,
+        "eos_token_id": raw["eos_token_id"],
+        "pad_token_id": raw["pad_token_id"],
+    }
+    for quant_key in ("quantization", "quantization_config"):
+        if raw.get(quant_key) is not None:
+            out[quant_key] = raw[quant_key]
+    return out
 
 
 def _thinker_meta(raw: dict[str, Any]) -> dict[str, Any]:
@@ -353,15 +362,17 @@ def resolve_thinker_path(model_id: str) -> Path | None:
     """Where the Thinker named by `model_id` is on this disk: a folder, or the repo id of one already fetched."""
     if not model_id:
         return None
-    path = Path(model_id).expanduser()
+    wanted = model_id.strip()
+    path = Path(wanted).expanduser()
     if path.is_dir():
         return path if is_thinker_checkpoint(path) else None
-    if model_id.strip().lower().rstrip("/") != THINKER_REPO:
+    repo = THINKER_REPO if wanted.lower().rstrip("/") == THINKER_REPO else wanted.rstrip("/")
+    if "/" not in repo or repo.startswith((".", "/")):
         return None
     try:
         from huggingface_hub import snapshot_download
 
-        snap = Path(snapshot_download(repo_id=THINKER_REPO, local_files_only=True))
+        snap = Path(snapshot_download(repo_id=repo, local_files_only=True))
     except Exception:
         return None
     return snap if is_thinker_checkpoint(snap) else None
@@ -403,13 +414,25 @@ def load_thinker(path: Path | str, *, lazy: bool = False, as_stored: bool = Fals
         raw = json.loads((path / "config.json").read_text())
         meta, config = _thinker_meta(raw), text_config_for_mlx(raw)
         text, config = load_model(path, lazy=lazy, model_config=config, get_model_classes=_text_model_classes)
-        index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
-        shards = sorted({shard for name, shard in index.items() if name.startswith("audio_encoder.")})
-        if any(Path(s).name != s for s in shards):
-            raise ValueError("invalid shard path in the checkpoint index")
-        enc_weights = {}
-        for shard in shards:
-            enc_weights.update(encoder_weights_from_checkpoint(mx.load(str(path / shard))))
+        standalone_enc = next(
+            (path / name for name in (ENCODER_WEIGHTS, "audio_encoder.safetensors") if (path / name).is_file()),
+            None,
+        )
+        if standalone_enc is not None:
+            raw_enc = mx.load(str(standalone_enc))
+            enc_weights = (
+                encoder_weights_from_checkpoint(raw_enc)
+                if any(k.startswith("audio_encoder.") for k in raw_enc)
+                else raw_enc
+            )
+        else:
+            index = json.loads((path / "model.safetensors.index.json").read_text())["weight_map"]
+            shards = sorted({shard for name, shard in index.items() if name.startswith("audio_encoder.")})
+            if any(Path(s).name != s for s in shards):
+                raise ValueError("invalid shard path in the checkpoint index")
+            enc_weights = {}
+            for shard in shards:
+                enc_weights.update(encoder_weights_from_checkpoint(mx.load(str(path / shard))))
     # float32 for the encoder: the checkpoint's bfloat16 values are kept exactly, and it is 1% of the model
     encoder = _load_encoder(meta["audio_encoder_config"], enc_weights, dtype=mx.float32)
     tokenizer = _load_tokenizer(path, meta["eos_token_id"])
@@ -429,6 +452,8 @@ def convert(src: Path | str, out: Path | str, *, bits: int = 8, group_size: int 
     src, out = Path(str(src)).expanduser(), Path(str(out)).expanduser()
     if not (src / "config.json").is_file() or (src / THINKER_META).is_file():
         raise ValueError(f"{src} is not Fish Audio's original Thinker checkpoint")
+    if json.loads((src / "config.json").read_text()).get("quantization") is not None:
+        raise ValueError(f"{src} is already a quantized MLX checkpoint")
     if out.exists() and any(out.iterdir()):
         raise ValueError(f"{out} is not empty")
 
