@@ -27,7 +27,7 @@ SparkLive gives any AI a face and a voice you can call from a browser or the nat
 
 ## Before you start
 
-This is SparkLive 0.4.1. The web studio and the one-command install arrived in 0.4.0, so it is young software: read this first.
+This is SparkLive 0.4.3. The web studio and the one-command install arrived in 0.4.0, so it is young software: read this first.
 
 - **Hardware**: one NVIDIA DGX Spark (GB10, 128 GB unified memory), with Docker and the NVIDIA container runtime. The default profile holds about 43 GiB of GPU memory at rest and 61 GiB at its peak while an avatar is being built; the [profiles](#profiles) table has the others, including one sized for a 64 GB box.
 - **Models install as packs, each under its own license.** `./bin/sparklive install` fetches every model a profile needs from Hugging Face, checks each file against its checksum, and adds a starter avatar. See [Models and licenses](#models-and-licenses) for what each allows: the video pack and the portrait pack are for research use only.
@@ -126,6 +126,8 @@ docker build -f deploy/Dockerfile.gateway -t sparklive-gateway:latest .
 ```
 
 `--no-cache` makes the engine image fetch the current engine. `install` checks the packs already on disk and fetches only what changed, and `--no-starter` leaves the Mira you have alone. Your avatars, minds and keys are kept; the engine restarts, so calls in progress end.
+
+To take a newer Mira instead, leave `--no-starter` off. The engine reads each avatar from its own copy of her files: if nobody changed Mira on this box, that copy is replaced with the new one, and if somebody did (a new voice, a filmed clip) it is kept, so there `--no-starter` is the right choice. A box that has only ever run 0.4.2 or earlier kept no note of the Mira it was given: there, update as above first, open the page once, then run `./bin/sparklive install` and reload the page.
 
 ## Models and licenses
 

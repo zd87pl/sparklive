@@ -187,7 +187,7 @@ def main() -> None:
             res = {
                 "protocolVersion": "2024-11-05",
                 "capabilities": {"tools": {}},
-                "serverInfo": {"name": "sparklive-mcp", "version": "0.4.1"},
+                "serverInfo": {"name": "sparklive-mcp", "version": "0.4.3"},
             }
         elif method == "notifications/initialized":
             continue

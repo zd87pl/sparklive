@@ -11,6 +11,7 @@ from pathlib import Path
 import random
 import re
 import tempfile
+import threading
 import time
 from typing import Any, Callable
 
@@ -96,10 +97,27 @@ def mount_studio_routes(
     )
     app[MOTION_MANAGER_KEY] = motion_mgr
 
+    renewed: set[str] = set()  # avatars that arrived in a newer version the engine has yet to be given
+    adopting = threading.Lock()  # two looks at once would copy the same file over each other
+
+    def adopt_avatars() -> None:
+        """Take in the avatars that arrived from elsewhere, and give a running engine those that came
+        in a newer version. Not during a call: taking an avatar's files again restarts her on stage."""
+        with adopting:
+            renewed.update(adopt_shipped_avatars(eff_packs, eff_banks))
+            if is_live_active is not None and is_live_active():
+                return
+            for slug in sorted(renewed):
+                try:
+                    register_avatar_live(engine_url.rstrip("/"), slug, eff_banks, switch_to=False)
+                except Exception:
+                    continue  # the engine is still starting: the next look asks again
+                renewed.discard(slug)
+
     def restore_avatar(slug: str) -> dict[str, Any] | None:
         """Re-register an avatar this studio built with an engine that no longer knows it (it restarted)."""
         slug = slugify_avatar(slug)
-        adopt_shipped_avatars(eff_packs, eff_banks)
+        adopt_avatars()
         if not (eff_banks / f"{slug}_wander_bank.safetensors").is_file():
             return None
         return register_avatar_live(engine_url.rstrip("/"), slug, eff_banks, switch_to=True)
@@ -160,7 +178,7 @@ def mount_studio_routes(
 
     async def list_avatars(_req: web.Request) -> web.Response:
         def avatars_here() -> tuple[list[dict[str, Any]], bool]:
-            adopt_shipped_avatars(eff_packs, eff_banks)
+            adopt_avatars()
             avatars = list_studio_avatars(eff_packs, eff_banks)
             register_forgotten_avatars(engine_url.rstrip("/"), avatars, eff_banks)
             return avatars, can_clone_voice(engine_url)

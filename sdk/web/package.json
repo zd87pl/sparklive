@@ -1,6 +1,6 @@
 {
   "name": "@enntity/spark-live",
-  "version": "0.4.1",
+  "version": "0.4.3",
   "description": "Zero-dependency browser WebRTC + WebSocket client SDK and <spark-live> Web Component for SparkLive.",
   "type": "module",
   "main": "spark-live.js",

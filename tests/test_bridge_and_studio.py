@@ -4,6 +4,7 @@
 import asyncio
 import base64
 import io
+import hashlib
 import json
 import math
 import os
@@ -102,6 +103,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.encoded_recordings: list[bytes] = []
         self.heard: str | None = None  # what the listener hears, when not its usual line
         self.take_seconds = 2.5  # how long the engine speaks for
+        self.in_call = False  # whether somebody is in a call with the avatar on stage
 
         # Dedicated mock Glitter server started before gateway app is frozen
         mock_app = web.Application()
@@ -284,6 +286,7 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
             web_root=REPO_ROOT / "web",
             packs_root=self.tmp_path / "avatars",
             banks_dir=self.tmp_path / "banks",
+            is_live_active=lambda: self.in_call,
         )
         return app
 
@@ -810,6 +813,93 @@ class BridgeAndStudioHttpTests(AioHTTPTestCase):
         self.assertEqual(self.registered_calls[-1]["entity"], "mira")
         self.assertTrue(self.registered_calls[-1]["switch_to"])
         self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"changed here")
+
+    def _install_mira(self, files: dict[str, bytes]) -> None:
+        """Leave a published Mira in the avatars folder as the installer does: her files, then the
+        list of their checksums."""
+        pack = self.tmp_path / "avatars" / "mira-avatar"
+        for name, content in files.items():
+            (pack / name).parent.mkdir(parents=True, exist_ok=True)
+            (pack / name).write_bytes(content)
+        (pack / "manifest.json").write_text(json.dumps({"slug": "mira", "name": "Mira"}))
+        listed = {name: {"bytes": len(content), "sha256": hashlib.sha256(content).hexdigest()} for name, content in files.items()}
+        (pack / "sparkle.json").write_text(json.dumps({"schema": "glitter.sparkle.v1", "name": "mira-avatar", "files": listed}))
+
+    async def _look_at_the_avatars(self) -> list[tuple[str, bool]]:
+        """Open the studio's list, and say what the engine was given because of it."""
+        told = len(self.registered_calls)
+        async with self.client.get("/v1/studio/avatars") as r:
+            self.assertEqual(r.status, 200)
+        return [(c["entity"], c["switch_to"]) for c in self.registered_calls[told:]]
+
+    async def test_a_newer_published_avatar_replaces_one_nobody_changed_here(self):
+        """A box that has the starter keeps the engine's own copy of her files. A newer starter has to
+        reach that copy, or an update leaves her as she was: but never over what was changed here."""
+        voice, bank, clip = "bank/mira_voice_ref.json", "bank/mira_wander_bank.safetensors", "dynamic_pack/gestures/smile.glitclip"
+        banks, assets = self.tmp_path / "banks", self.tmp_path / "assets"
+        kept_clip = assets / "scene_cache" / "dynamic_pack" / "mira" / "gestures" / "smile.glitclip"
+
+        with unittest.mock.patch.dict(os.environ, {"SPARKLIVE_ASSETS_DIR": str(assets)}):
+            self._install_mira({voice: b"first voice", bank: b"first bank", clip: b"first clip"})
+            self.assertEqual(await self._look_at_the_avatars(), [("mira", False)])  # new to the engine
+            self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"first voice")
+
+            self._install_mira({voice: b"second voice", bank: b"first bank", clip: b"second clip"})
+            # the engine knows her, with the voice it was given before: it is given her again
+            self.assertEqual(await self._look_at_the_avatars(), [("mira", False)])
+            self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"second voice")
+            self.assertEqual((banks / "mira_wander_bank.safetensors").read_bytes(), b"first bank")
+            self.assertEqual(kept_clip.read_bytes(), b"second clip")
+            self.assertEqual([f.name for f in banks.iterdir() if f.name.startswith(".")], [])  # nothing half-copied
+            self.assertEqual(await self._look_at_the_avatars(), [])  # once, not at every look
+
+            # her voice is changed here: from now on what arrives replaces nothing of hers
+            (banks / "mira_voice_ref.json").write_bytes(b"changed here")
+            self._install_mira({voice: b"third voice", bank: b"third bank", clip: b"third clip"})
+            self.assertEqual(await self._look_at_the_avatars(), [])
+            self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"changed here")
+            self.assertEqual((banks / "mira_wander_bank.safetensors").read_bytes(), b"first bank")  # not half of a newer her
+            self.assertEqual(kept_clip.read_bytes(), b"second clip")
+
+    async def test_a_box_that_kept_no_note_of_what_arrived_still_knows_an_untouched_avatar(self):
+        """A box installed before this one kept notes has only the files. A copy that is the published
+        file is untouched; one that differs may be somebody's work, and stays."""
+        voice, bank = "bank/mira_voice_ref.json", "bank/mira_wander_bank.safetensors"
+        banks, notes = self.tmp_path / "banks", self.tmp_path / "avatars" / ".shipped.json"
+        self._install_mira({voice: b"first voice", bank: b"first bank"})
+        await self._look_at_the_avatars()
+
+        notes.unlink()  # as an older box is: her files as they arrived, and no note
+        await self._look_at_the_avatars()
+        self._install_mira({voice: b"second voice", bank: b"first bank"})
+        self.assertEqual(await self._look_at_the_avatars(), [("mira", False)])
+        self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"second voice")
+
+        notes.unlink()  # an older box that took the newer starter before it took this code
+        self._install_mira({voice: b"third voice", bank: b"first bank"})
+        self.assertEqual(await self._look_at_the_avatars(), [])
+        self.assertEqual((banks / "mira_voice_ref.json").read_bytes(), b"second voice")
+
+        # a replacement that stopped half way is finished at the next look, not taken for a change made here
+        self._install_mira({voice: b"fourth voice", bank: b"fourth bank"})
+        notes.write_text(json.dumps({"mira": {voice: hashlib.sha256(b"second voice").hexdigest(), bank: hashlib.sha256(b"first bank").hexdigest()}}))
+        (banks / "mira_voice_ref.json").write_bytes(b"fourth voice")
+        self.assertEqual(await self._look_at_the_avatars(), [("mira", False)])
+        self.assertEqual((banks / "mira_wander_bank.safetensors").read_bytes(), b"fourth bank")
+
+    async def test_a_newer_avatar_waits_for_a_call_to_end_before_the_engine_takes_it(self):
+        """Taking an avatar's files again restarts whatever she is doing on stage."""
+        voice, bank = "bank/mira_voice_ref.json", "bank/mira_wander_bank.safetensors"
+        self._install_mira({voice: b"first voice", bank: b"first bank"})
+        await self._look_at_the_avatars()
+        self._install_mira({voice: b"second voice", bank: b"first bank"})
+
+        self.in_call = True
+        self.assertEqual(await self._look_at_the_avatars(), [])
+        self.assertEqual((self.tmp_path / "banks" / "mira_voice_ref.json").read_bytes(), b"second voice")
+        self.in_call = False
+        self.assertEqual(await self._look_at_the_avatars(), [("mira", False)])
+        self.assertEqual(await self._look_at_the_avatars(), [])
 
     async def test_stdlib_attach_bridge_roundtrip(self):
         from bridge.attach import run_attach_loop

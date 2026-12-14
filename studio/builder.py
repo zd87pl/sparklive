@@ -19,6 +19,7 @@ from __future__ import annotations
 import array
 import base64
 import difflib
+import hashlib
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import io
@@ -1607,21 +1608,63 @@ def remove_avatar(packs_root: Path, banks_dir: Path, slug: str) -> None:
     os.replace(tmp, packs_root / ".removed.json")
 
 
-def adopt_shipped_avatars(packs_root: Path, banks_dir: Path) -> None:
+def _published_checksums(pack: Path) -> dict[str, str]:
+    """The checksum a published avatar lists for each of its files. The installer writes the list
+    last, so a version that is still arriving has none, and neither has an avatar made here."""
+    try:
+        files = json.loads((pack / "sparkle.json").read_text(encoding="utf-8"))["files"]
+        return {str(name): str(entry["sha256"]) for name, entry in files.items()}
+    except (OSError, ValueError, KeyError, TypeError, AttributeError):
+        return {}
+
+
+def _sha256(file: Path) -> str:
+    digest = hashlib.sha256()
+    with file.open("rb") as fh:
+        while block := fh.read(1 << 20):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def adopt_shipped_avatars(packs_root: Path, banks_dir: Path) -> set[str]:
     """An avatar folder that arrived from elsewhere (the starter, or a copy from another box) carries its
     compiled files in `bank/` and its filmed gesture clips in `dynamic_pack/`. Put each where the engine
     reads it, unless a file of that name is already there: what was built or changed here wins.
-    Only the folder's own files are taken: a link in it could point anywhere on the box."""
+    Only the folder's own files are taken: a link in it could point anywhere on the box.
+
+    A published avatar lists its files' checksums, and the list last taken in is noted beside the
+    avatars. When a newer version arrives and every copy here is still the file that was published,
+    the copies are replaced. Returns those avatars: a running engine still holds their older files."""
+    notes_file = packs_root / ".shipped.json"
+    try:
+        notes = json.loads(notes_file.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        notes = {}
+    noted = dict(notes) if isinstance(notes, dict) else {}
+    renewed: set[str] = set()
     for bank in packs_root.glob("*-avatar/bank"):
-        home = bank.parent.resolve()
-        slug = slugify_avatar(bank.parent.name.removesuffix("-avatar"))
+        pack, home = bank.parent, bank.parent.resolve()
+        slug = slugify_avatar(pack.name.removesuffix("-avatar"))
         moves = [(src, banks_dir / src.name) for src in bank.glob(f"{slug}_*")]
         clips_home = filmed_clips_dir(slug)
         if clips_home:
-            clips = bank.parent / "dynamic_pack"
+            clips = pack / "dynamic_pack"
             moves += [(src, clips_home / src.relative_to(clips)) for src in clips.rglob("*")]
+        moves = [(src, dst) for src, dst in moves if src.is_file() and home in src.resolve().parents]
+
+        published = _published_checksums(pack)
+        arrived = {src.relative_to(pack).as_posix(): dst for src, dst in moves}
+        listing = {name: published[name] for name in arrived if name in published}
+        replace: set[Path] = set()
+        if listing and noted.get(slug) != listing:  # a version this box has not weighed yet
+            was = noted[slug] if isinstance(noted.get(slug), dict) else {}
+            here = {name: _sha256(arrived[name]) for name in listing if arrived[name].is_file()}
+            # untouched: each copy is the file last taken in, or already the one that has arrived
+            if all(checksum in (was.get(name), listing[name]) for name, checksum in here.items()):
+                replace = {arrived[name] for name, checksum in here.items() if checksum != listing[name]}
+
         for src, dst in moves:
-            if dst.exists() or not src.is_file() or home not in src.resolve().parents:
+            if dst.exists() and dst not in replace:
                 continue
             dst.parent.mkdir(parents=True, exist_ok=True)
             arriving = dst.with_name(f".{dst.name}.{os.getpid()}.part")  # never a half-written file under its name
@@ -1630,6 +1673,15 @@ def adopt_shipped_avatars(packs_root: Path, banks_dir: Path) -> None:
                 os.replace(arriving, dst)
             finally:
                 arriving.unlink(missing_ok=True)
+        if replace:
+            renewed.add(slug)
+        if listing:
+            noted[slug] = listing
+    if noted != notes:
+        tmp = packs_root / ".shipped.json.tmp"
+        tmp.write_text(json.dumps(noted), encoding="utf-8")
+        os.replace(tmp, notes_file)
+    return renewed
 
 
 def list_studio_avatars(packs_root: Path, banks_dir: Path) -> list[dict[str, Any]]:
