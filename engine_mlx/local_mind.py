@@ -295,7 +295,6 @@ class LocalMLXMind:
             return self._model, self._tokenizer, self._loaded_model_id
 
         import mlx.core as mx
-        from mlx_lm import load
         from mlx_lm.tokenizer_utils import TokenizerWrapper
 
         if self._stream is None:
@@ -316,8 +315,7 @@ class LocalMLXMind:
         last_exc: Exception | None = None
         for cand in candidates:
             try:
-                resolved_path = _resolve_local_snapshot_or_id(cand)
-                model, tok = load(resolved_path)
+                model, tok = self._load_weights(cand)
                 if not isinstance(tok, TokenizerWrapper):
                     tok = TokenizerWrapper(tok)
                 mx.eval(model.parameters())
@@ -336,6 +334,35 @@ class LocalMLXMind:
         self._last_error = f"{type(last_exc).__name__}: {last_exc}" if last_exc else "Failed to load MLX LLM"
         raise RuntimeError(f"Unable to load local MLX Mind model '{desired}': {self._last_error}")
 
+    # ---- what a mind of another kind changes (engine_mlx.thinker) ------------------------------
+
+    hears_audio = False  # True for a model that takes `input_audio` parts on /v1/chat/completions
+
+    def _load_weights(self, model_id: str) -> tuple[Any, Any]:
+        from mlx_lm import load
+
+        return load(_resolve_local_snapshot_or_id(model_id))
+
+    def _sampling(self, payload: dict[str, Any]) -> dict[str, Any]:
+        temp = max(0.0, min(2.0, float(payload.get("temperature", 0.7))))
+        raw_max = payload.get("max_tokens") or payload.get("max_completion_tokens") or self.default_max_tokens
+        return {
+            "temperature": temp,
+            "top_p": max(0.05, min(1.0, float(payload.get("top_p", 0.9)))),
+            "max_tokens": max(1, min(2048, int(raw_max))),
+            "repetition_penalty": float(payload.get("repetition_penalty", 1.05 if temp > 0 else 1.0)),
+        }
+
+    def _prepare_prompt(self, model: Any, tok: Any, payload: dict[str, Any], messages: list[dict[str, str]]) -> tuple[list[int], Any]:
+        """The turn's token ids, and embeddings to give the model in their place (None: the ids are enough)."""
+        return self._build_prompt_ids(tok, messages), None
+
+    def _reply_filter(self) -> Any:
+        return _ThinkingTagFilter()
+
+    def _warm_messages(self) -> list[dict[str, Any]]:
+        return [{"role": "system", "content": "Reply in one word."}, {"role": "user", "content": "Hi"}]
+
     def preload(self, model_id: str | None = None) -> bool:
         """Load LLM weights onto Metal GPU and compile top-p sampler + transformer kernels."""
         try:
@@ -345,11 +372,8 @@ class LocalMLXMind:
                 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
                 model, tok, _ = self._ensure_loaded_sync(model_id)
-                warm_msgs = [
-                    {"role": "system", "content": "Reply in one word."},
-                    {"role": "user", "content": "Hi"},
-                ]
-                prompt_ids = self._build_prompt_ids(tok, warm_msgs)
+                warm = {"messages": self._warm_messages()}
+                prompt_ids, embeds = self._prepare_prompt(model, tok, warm, self._warm_messages())
                 sampler = make_sampler(temp=0.7, top_p=0.9)
                 processors = make_logits_processors(repetition_penalty=1.05)
                 for idx, (tok_id, _) in enumerate(
@@ -360,6 +384,7 @@ class LocalMLXMind:
                         max_tokens=2,
                         sampler=sampler,
                         logits_processors=processors,
+                        **({"input_embeddings": embeds} if embeds is not None else {}),
                     )
                 ):
                     if idx >= 1 or tok_id in tok.eos_token_ids:
@@ -458,11 +483,8 @@ class LocalMLXMind:
         messages = normalize_chat_messages(
             payload.get("messages"), default_system_prompt=self.default_system_prompt
         )
-        temp = max(0.0, min(2.0, float(payload.get("temperature", 0.7))))
-        top_p = max(0.05, min(1.0, float(payload.get("top_p", 0.9))))
-        raw_max = payload.get("max_tokens") or payload.get("max_completion_tokens") or self.default_max_tokens
-        max_tokens = max(1, min(2048, int(raw_max)))
-        rep_penalty = float(payload.get("repetition_penalty", 1.05 if temp > 0 else 1.0))
+        how = self._sampling(payload)
+        temp, top_p, max_tokens, rep_penalty = how["temperature"], how["top_p"], how["max_tokens"], how["repetition_penalty"]
 
         raw_stop = payload.get("stop")
         stop_seqs: list[str] = []
@@ -482,10 +504,11 @@ class LocalMLXMind:
                 from mlx_lm.sample_utils import make_logits_processors, make_sampler
 
                 model, tok, active_model_id = self._ensure_loaded_sync(req_model)
-                prompt_ids = self._build_prompt_ids(tok, messages)
+                prompt_ids, embeds = self._prepare_prompt(model, tok, payload, messages)
                 prompt_len = len(prompt_ids)
                 detok = tok.detokenizer
-                think_filter = _ThinkingTagFilter()
+                detok.reset()
+                think_filter = self._reply_filter()
 
                 sampler = make_sampler(temp=temp, top_p=top_p if temp > 0 else 0.0)
                 processors = (
@@ -509,6 +532,7 @@ class LocalMLXMind:
                     max_tokens=max_tokens,
                     sampler=sampler,
                     logits_processors=processors,
+                    **({"input_embeddings": embeds} if embeds is not None else {}),
                 )
                 try:
                     for tok_id, _ in gen_iter:

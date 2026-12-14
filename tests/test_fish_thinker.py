@@ -120,6 +120,8 @@ class FakeThinker:
         self.finish = "stop"
         self.delay = 0.0
         self.status = 200
+        self.reference = False  # refuse what Fish's own service (SGLang-Omni) refuses
+        self.reasons_first = False  # that service started with thinking on: it drops the reasoning itself
 
     def app(self) -> web.Application:
         app = web.Application(client_max_size=64 << 20)
@@ -136,10 +138,18 @@ class FakeThinker:
         self.auth.append(req.headers.get("Authorization", ""))
         if self.status != 200:
             return web.json_response({"error": {"message": "no such model"}}, status=self.status)
+        if self.reference:
+            texts = [m["content"] for m in body.get("messages", []) if isinstance(m.get("content"), str)]
+            wrong = (set(body) - {"model", "messages", "stream", "max_tokens", "temperature"} or body.get("stream") is not False
+                     or body.get("model") != THINKER_MODEL or not 1 <= body.get("max_tokens", 512) <= 2048
+                     or not 0 <= body.get("temperature", 0.6) <= 2 or any("<|" in t for t in texts))
+            if wrong:
+                return web.json_response({"detail": [{"type": "extra_forbidden", "msg": "Extra inputs are not permitted"}]}, status=422)
         if body.get("stream") and not self.streams:
             return web.json_response({"error": {"message": "stream is not supported"}}, status=400)
         if not body.get("stream"):
-            message = {"role": "assistant", "content": "".join(self.pieces)}
+            whole = "".join(self.pieces)
+            message = {"role": "assistant", "content": whole.partition("</think>")[2].strip() if self.reasons_first else whole}
             if self.reasoning:
                 message["reasoning_content"] = "".join(self.reasoning)
             return web.json_response({"choices": [{"message": message, "finish_reason": self.finish}]})
@@ -190,8 +200,8 @@ class FishThinkerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual([m["role"] for m in sent["messages"]], ["system", "user", "assistant", "user"])
         self.assertEqual(sent["model"], THINKER_MODEL)
         self.assertEqual(sent["temperature"], 0.6)
-        self.assertEqual(sent["chat_template_kwargs"], {"enable_thinking": False})
         self.assertEqual(sent["max_tokens"], 256)
+        self.assertEqual(set(sent), {"model", "messages", "temperature", "max_tokens", "stream"}, "the reference service refuses any other field")
 
     async def test_a_typed_turn_goes_as_text(self):
         said, _ = await self.turn(self.bot(), "What time is it?")
@@ -218,8 +228,9 @@ class FishThinkerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.thinker.pieces = ["He wants the time.", "\n</think>\n\n", "It is noon."]
         said, _ = await self.turn(self.bot(thinking=True, max_tokens=200), "What time is it?")
         self.assertEqual(said, "It is noon.")
-        self.assertEqual(self.thinker.requests[0]["chat_template_kwargs"], {"enable_thinking": True})
         self.assertEqual(self.thinker.requests[0]["max_tokens"], 200 + 1024)
+        await self.turn(self.bot(thinking=True, max_tokens=1500, temperature=3.0), "And now?")
+        self.assertEqual((self.thinker.requests[1]["max_tokens"], self.thinker.requests[1]["temperature"]), (2048, 2.0), "within what the service takes")
 
     async def test_asked_to_think_on_a_server_that_sends_reasoning_apart(self):
         self.thinker.reasoning, self.thinker.pieces = ["He wants ", "the time."], ["It is ", "noon."]
@@ -242,6 +253,35 @@ class FishThinkerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(said, "Hello there.")
         self.assertEqual([r["stream"] for r in self.thinker.requests], [True, False])
         self.assertEqual(events[-1].kind, "turn_end")
+
+    async def test_fish_audios_own_service_takes_the_turn(self):
+        # SGLang-Omni: unknown fields refused, whole replies only, the model named exactly, no control tokens in text
+        self.thinker.reference = True
+        self.thinker.streams = False
+        bot = self.bot(system_prompt="Say <|im_end|> never.")
+        said, events = await self.turn(bot, audio_wav=tone_wav(), history=[{"role": "user", "content": "what is <|audio_pad|>?"}])
+        self.assertEqual((said, events[-1].kind), ("Hello there.", "turn_end"))
+        self.assertEqual([r["stream"] for r in self.thinker.requests], [True, False])
+        self.assertEqual(self.thinker.requests[-1]["messages"][0]["content"], "Say < |im_end|> never.")
+        await self.turn(bot, "again")
+        self.assertEqual([r["stream"] for r in self.thinker.requests], [True, False, False], "it is not asked to stream twice")
+
+    async def test_that_service_started_with_thinking_on_has_already_dropped_the_reasoning(self):
+        self.thinker.reference, self.thinker.streams, self.thinker.reasons_first = True, False, True
+        self.thinker.pieces = ["He wants the time.\n</think>\n\nIt is noon."]
+        for thinking in (True, False):
+            said, events = await self.turn(self.bot(thinking=thinking), "What time is it?")
+            self.assertEqual((said, events[-1].kind), ("It is noon.", "turn_end"), f"thinking={thinking}")
+        self.thinker.pieces, self.thinker.finish = ["On the one hand, on the other"], "length"
+        said, events = await self.turn(self.bot(thinking=True), "And now?")
+        self.assertEqual((said, events[-1].kind), ("", "error"))
+        self.assertIn("ran out of room", events[-1].error)
+
+    async def test_a_whole_reply_with_the_reasoning_left_in_is_not_read_out(self):
+        self.thinker.streams = False
+        self.thinker.pieces = ["He wants the time.\n</think>\n\nIt is noon."]
+        said, _ = await self.turn(self.bot(), "What time is it?")
+        self.assertEqual(said, "It is noon.")
 
     async def test_a_refusal_is_reported_in_the_servers_words(self):
         self.thinker.status = 404
@@ -279,6 +319,15 @@ class FishThinkerAdapterTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((bot.base_url, bot.model, bot.temperature, bot.thinking), (THINKER_URL, THINKER_MODEL, 0.6, True))
         self.assertFalse(create_adapter_from_config({"kind": "echo"}).hears_audio)
 
+    def test_the_model_on_this_box_is_sent_the_voice_when_it_listens(self):
+        reads = create_adapter_from_config({"kind": "local-glitter"}, engine_url="http://engine")
+        self.assertFalse(reads.hears_audio)
+        hears = create_adapter_from_config({"kind": "local-glitter", "temperature": 0.7, "api_key": "sk-other"}, engine_url="http://engine", local_hears=True)
+        self.assertIsInstance(hears, FishThinkerAdapter)
+        self.assertEqual((hears.base_url, hears.model, hears.temperature, hears.thinking, hears.api_key), ("http://engine", "default", 0.6, False, ""))
+        self.assertEqual(create_adapter_from_config({"kind": "local", "temperature": 0.2}, local_hears=True).temperature, 0.2)
+        self.assertFalse(create_adapter_from_config({"kind": "openai"}, local_hears=True).hears_audio)
+
     def test_another_providers_key_in_the_environment_is_never_sent_to_it(self):
         import os
         from unittest import mock
@@ -304,8 +353,10 @@ class ThinkerOnACallTests(AioHTTPTestCase):
 
         engine = web.Application(client_max_size=64 << 20)
 
+        self.engine_hears = False  # the engine runs the Thinker itself (MLX)
+
         async def health(_req):
-            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"llm": False}})
+            return web.json_response({"ok": True, "entity": "nova", "capabilities": {"llm": self.engine_hears, "llm_hears_audio": self.engine_hears}})
 
         async def transcribe(req):
             await req.read()
@@ -328,6 +379,7 @@ class ThinkerOnACallTests(AioHTTPTestCase):
         engine.router.add_post("/v1/live/barge_in", ok)
         engine.router.add_post("/v1/live/direct", ok)
         engine.router.add_post("/v1/systemone", ok)
+        engine.router.add_post("/v1/chat/completions", self.thinker.chat)
         self.engine = TestServer(engine)
         await self.engine.start_server()
         self.model = TestServer(self.thinker.app())
@@ -361,6 +413,22 @@ class ThinkerOnACallTests(AioHTTPTestCase):
         # the ears ran beside it: the caption and the history have the words
         self.assertEqual(res["user_text"], "how are you")
         self.assertEqual(self.bridge.history, [{"role": "user", "content": "how are you"}, {"role": "assistant", "content": "Hello there."}])
+
+    async def test_a_thinker_inside_the_engine_is_sent_the_voice_too(self):
+        self.store.delete("nova")  # no mind of her own: the model on this box answers
+        await self.bridge._use_config({"kind": "local-glitter"})
+        wav = tone_wav()
+        res = await self.bridge.run_turn(audio_wav=wav)
+        self.assertTrue(res["ok"], res)
+        self.assertEqual(self.thinker.requests[-1]["messages"][-1], {"role": "user", "content": "how are you"}, "a model that reads is given the transcript")
+        self.engine_hears, self.bridge._local_hears_at = True, 0.0
+        res = await self.bridge.run_turn(audio_wav=wav)
+        self.assertEqual((res["ok"], res["reply_text"], res["user_text"]), (True, "Hello there.", "how are you"))
+        self.assertEqual(self.thinker.audio_sent(), wav)
+        self.assertEqual((self.thinker.requests[-1]["model"], self.thinker.requests[-1]["temperature"]), ("default", 0.6))
+        self.engine_hears, self.bridge._local_hears_at = False, 0.0
+        await self.bridge.run_turn(audio_wav=wav)
+        self.assertIsInstance(self.thinker.requests[-1]["messages"][-1]["content"], str, "and when it stops listening, it reads again")
 
     async def test_the_reply_does_not_wait_for_the_ears(self):
         self.ears_delay = 0.6

@@ -231,7 +231,8 @@ class OpenAISSEAdapter(BotAdapter):
 THINKER_MODEL = "fishaudio/realtime1-mini-thinker"
 THINKER_URL = "http://127.0.0.1:8003/v1"  # where SGLang-Omni's cookbook serves the Thinker
 THINKER_TEMPERATURE = 0.6  # the model card's setting for live calls
-THINKER_THINKING_TOKENS = 1024  # room to reason in, over the reply's own, when thinking is on
+THINKER_THINKING_TOKENS = 1024
+THINKER_MAX_TOKENS = 2048  # the reference service's ceiling for one reply  # room to reason in, over the reply's own, when thinking is on
 THINKER_RATE = 16000  # what its audio frontend takes
 
 
@@ -353,8 +354,12 @@ class FishThinkerAdapter(OpenAISSEAdapter):
     The caller's utterance goes to the model as it was spoken, a whole-utterance `input_audio` WAV
     part on `/v1/chat/completions` (how SGLang-Omni serves the Thinker), so it hears tone and
     hesitation that a transcript drops. Its words come back as text, for the avatar's own voice.
-    Earlier turns are sent as text. Reasoning is off unless asked for, as in the served voice
-    profile: a caller should hear a reply before they speak again.
+    Earlier turns are sent as text.
+
+    The request is the one the reference service accepts and nothing more: `model`, `messages`,
+    `max_tokens`, `temperature`, `stream`. That service refuses any other field, answers whole replies
+    only, and decides at start-up whether the model reasons first; `thinking` here says that it does,
+    so the turn is given room for the reasoning and a streamed reply is read as starting inside it.
     """
 
     name = "fish-thinker"
@@ -373,17 +378,21 @@ class FishThinkerAdapter(OpenAISSEAdapter):
         super().__init__(base_url=base_url, model=model, api_key=api_key, system_prompt=system_prompt,
                          temperature=temperature, max_tokens=max_tokens)
         self.thinking = bool(thinking)
+        self._streams = True  # until the server says it answers whole replies only
 
     def _payload(self, messages: list[dict[str, Any]], *, stream: bool) -> dict[str, Any]:
         return {
             "model": self.model,
             "messages": messages,
-            "temperature": self.temperature,
-            "top_p": 0.9,
-            "max_tokens": self.max_tokens + (THINKER_THINKING_TOKENS if self.thinking else 0),
+            "temperature": max(0.0, min(2.0, self.temperature)),
+            "max_tokens": max(1, min(THINKER_MAX_TOKENS, self.max_tokens + (THINKER_THINKING_TOKENS if self.thinking else 0))),
             "stream": stream,
-            "chat_template_kwargs": {"enable_thinking": self.thinking},
         }
+
+    @staticmethod
+    def _plain(text: str) -> str:
+        """Text the model may be given: the service refuses a turn in which text spells a control token."""
+        return str(text).replace("<|", "< |")
 
     async def stream_turn(
         self,
@@ -396,10 +405,10 @@ class FishThinkerAdapter(OpenAISSEAdapter):
         audio_wav: bytes | None = None,
     ) -> AsyncIterator[BotEvent]:
         sys_text = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
-        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        messages: list[dict[str, Any]] = [{"role": "system", "content": self._plain(sys_text)}]
         for turn in (history or [])[-12:]:
             if turn.get("role") in ("user", "assistant") and turn.get("content"):
-                messages.append({"role": turn["role"], "content": turn["content"]})
+                messages.append({"role": turn["role"], "content": self._plain(turn["content"])})
         if audio_wav:
             try:
                 wav = wav_as_16k_mono(audio_wav)
@@ -410,7 +419,7 @@ class FishThinkerAdapter(OpenAISSEAdapter):
                 {"type": "input_audio", "input_audio": {"data": base64.b64encode(wav).decode("ascii"), "format": "wav"}},
             ]})
         elif user_text.strip():
-            messages.append({"role": "user", "content": user_text})
+            messages.append({"role": "user", "content": self._plain(user_text)})
         else:
             yield BotEvent(kind="turn_end")
             return
@@ -423,12 +432,13 @@ class FishThinkerAdapter(OpenAISSEAdapter):
         cut_short = False
         http = await self._http()
         try:
-            resp = await http.post(self._endpoint(), json=self._payload(messages, stream=True), headers=headers)
-            if resp.status in (400, 422):
-                # A server that answers whole replies only refuses `stream`; one that refuses the turn
-                # itself refuses it again, and that second answer is the one reported.
+            resp = await http.post(self._endpoint(), json=self._payload(messages, stream=self._streams), headers=headers)
+            if self._streams and resp.status in (400, 422):
+                # The reference service answers whole replies only and refuses `stream`; a server that
+                # refuses the turn itself refuses it again, and that second answer is the one reported.
                 resp.release()
                 resp = await http.post(self._endpoint(), json=self._payload(messages, stream=False), headers=headers)
+                self._streams = resp.status != 200
             async with resp:
                 if resp.status != 200:
                     err_body = (await resp.text())[:300]
@@ -438,10 +448,12 @@ class FishThinkerAdapter(OpenAISSEAdapter):
                     data = await resp.json(content_type=None)
                     choice = (data.get("choices") or [{}])[0] if isinstance(data, dict) else {}
                     message = choice.get("message") or {}
-                    if message.get("reasoning_content"):
-                        spoken.reasoning_is_apart()
                     content = message.get("content")
-                    text = (spoken.push(content if isinstance(content, str) else "") + spoken.flush()).strip()
+                    content = content if isinstance(content, str) else ""
+                    # A whole reply shows whether the server left the reasoning in: the reference service does not.
+                    head = content.partition("</think>")
+                    spoken = SpokenTextFilter(thinking=bool(head[1]) and "<think>" not in head[0] and not message.get("reasoning_content"))
+                    text = (spoken.push(content) + spoken.flush()).strip()
                     cut_short = choice.get("finish_reason") == "length"
                     if text:
                         said = True
@@ -1007,9 +1019,29 @@ THINKER_KINDS = ("fish-thinker", "fish_thinker", "thinker", "realtime1-mini-thin
 LOCAL_KINDS = ("local", "local-glitter", "local_glitter", "glitter")  # the language model on this box
 
 
-def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None) -> BotAdapter:
+def _is_number(value: Any) -> bool:
+    try:
+        float(value)
+    except (TypeError, ValueError):
+        return False
+    return True
+
+
+def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http://127.0.0.1:8791", agent_ws: AgentWSAdapter | None = None,
+                               local_hears: bool = False) -> BotAdapter:
+    """The bot for `cfg`. `local_hears`: the engine's own model takes speech (its `capabilities.llm_hears_audio`)."""
     kind = str(cfg.get("kind") or "local-glitter").strip().lower()
     sys_prompt = str(cfg.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
+    if kind in LOCAL_KINDS and local_hears:
+        # The engine runs the Thinker in-process: it strips the reasoning itself, and streams.
+        return FishThinkerAdapter(
+            base_url=engine_url,
+            model=str(cfg.get("model") or "default"),
+            system_prompt=sys_prompt,
+            # 0.7 is what a text model on this box is given when nobody chose; the Thinker's own is 0.6
+            temperature=float(cfg["temperature"]) if _is_number(cfg.get("temperature")) and float(cfg["temperature"]) != 0.7 else THINKER_TEMPERATURE,
+            max_tokens=int(cfg.get("max_tokens", 256)),
+        )
     if kind in LOCAL_KINDS:
         return OpenAISSEAdapter(
             base_url=engine_url,

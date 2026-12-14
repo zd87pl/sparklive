@@ -46,6 +46,7 @@ from .animator import (
 )
 from .flashhead import FlashHeadGenerator, is_metal_available
 from .local_mind import DEFAULT_LOCAL_LLM_MODEL, LocalMLXMind
+from .thinker import make_local_mind
 from .prosody import decode_wav_to_float32
 from .starter_pack import (
     STARTER_AVATAR_SLUG,
@@ -194,7 +195,11 @@ class AppleSiliconEngine:
         self.stt = MLXTranscriber(model_id=stt_model)
         self.stt._lock = self._metal_lock  # type: ignore[assignment]
 
-        self.local_mind = LocalMLXMind(model_id=self.llm_model or DEFAULT_LOCAL_LLM_MODEL)
+        # A Thinker folder as `--llm-model` makes the mind one that hears: /v1/chat/completions then takes `input_audio`.
+        self.local_mind: LocalMLXMind = make_local_mind(
+            self.llm_model or DEFAULT_LOCAL_LLM_MODEL,
+            thinking=os.environ.get("SPARKLIVE_THINKER_THINKING", "").strip().lower() in ("1", "true", "yes", "on"),
+        )
         self.local_mind._gen_lock = self._metal_lock  # type: ignore[assignment]
 
         use_flashhead = (not self.fast_test_mode) and is_metal_available()
@@ -830,6 +835,7 @@ def create_engine_app(engine: AppleSiliconEngine) -> web.Application:
                     "systemone": True,
                     "llm": engine.has_llm,
                     "local_llm": engine.has_llm,
+                    "llm_hears_audio": bool(not engine.llm_url and engine.has_llm and engine.local_mind.hears_audio),
                 },
             }
         )

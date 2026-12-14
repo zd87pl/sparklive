@@ -31,7 +31,7 @@ Gateway default port: **`:8790`** (proxies engine endpoints to Glitter on **`:87
 - `POST /v1/audio/transcriptions` — Parakeet 0.6B STT (raw WAV or OpenAI multipart); returns `text`, timings, AND zero-latency CPU `prosody` (`rms_db`, `peak_db`, `dynamic_range_db`, `brightness_db`, `f0_median_hz`, `f0_range_st`, `f0_end_rise_st`, `voicing_pct`, `speech_ratio`, `active_secs`, `words_per_sec`).
 - `POST /v1/audio/speech` — OpenAI-compatible 44.1 kHz WAV/PCM Drama 3 TTS. `response_format: "json"` answers `{wav_b64, …}` instead, and with `return_codes: true` also `codes` (the 10 codebooks just spoken): how the studio keeps a rolled voice.
 - `POST /v1/systemone` — SparkScore typed multi-question text/vision scoring (`priority: "opportunistic" | "pause"`).
-- `POST /v1/chat/completions` — Local Glitter LLM SSE endpoint (when running `single-box` profile).
+- `POST /v1/chat/completions` — Local Glitter LLM SSE endpoint (when running `single-box` profile). When `/health` reports `capabilities.llm_hears_audio` (the Mac engine started with a Fish Audio Thinker folder as `--llm-model`), a user message may carry `{"type": "input_audio", "input_audio": {"data": <base64>, "format": "wav"}}` parts: 16 kHz mono 16-bit WAV, up to 120 seconds each.
 - `POST /v1/embeddings` — Local Qwen3-Embedding endpoint.
 
 ## Voice-Call Bridge & External Bots

@@ -33,6 +33,7 @@ from .adapters import (
     AgentWSAdapter,
     BotAdapter,
     DEFAULT_VOICE_SYSTEM_PROMPT,
+    LOCAL_KINDS,
     create_adapter_from_config,
 )
 from .embodiment import (
@@ -172,8 +173,10 @@ class VoiceCallBridge:
                 not in ("0", "false", "no", "off"),
             }
         )
+        self._local_hears = False  # the engine's own model takes speech (its capabilities.llm_hears_audio)
+        self._local_hears_at = 0.0
         self.adapter: BotAdapter = create_adapter_from_config(
-            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
+            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws, local_hears=self._local_hears
         )
         self.embodiment = EmbodimentDirector()
         self._energy_posts: set[asyncio.Task] = set()
@@ -222,6 +225,27 @@ class VoiceCallBridge:
                 return False
         return bool((health.get("capabilities") or {}).get("llm"))
 
+    async def _hear_with_local_model(self) -> None:
+        """Send speech itself to the engine's model when that model listens (the Thinker on MLX)."""
+        if str(self.config.get("kind") or "local-glitter").strip().lower() not in LOCAL_KINDS:
+            return
+        health = getattr(self.hub, "telemetry", None) or {}
+        if "capabilities" not in health:
+            now = time.monotonic()
+            if now - self._local_hears_at < 15.0:
+                return
+            self._local_hears_at = now
+            try:
+                http = await self._session()
+                async with http.get(f"{self.engine_url}/health", timeout=aiohttp.ClientTimeout(total=2.0)) as r:
+                    health = await r.json()
+            except Exception:
+                return
+        hears = bool((health.get("capabilities") or {}).get("llm_hears_audio"))
+        if hears != self._local_hears:
+            self._local_hears = hears
+            await self._use_config({})
+
     def public_config(self) -> dict[str, Any]:
         safe = {k: v for k, v in self.config.items() if k != "api_key"}
         safe["has_api_key"] = bool(self.config.get("api_key"))
@@ -269,7 +293,7 @@ class VoiceCallBridge:
         old_adapter = self.adapter
         self.config.update(patch)
         self.adapter = create_adapter_from_config(
-            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws
+            self.config, engine_url=self.engine_url, agent_ws=self.agent_ws, local_hears=self._local_hears
         )
         if old_adapter is not self.agent_ws and old_adapter is not self.adapter:
             await old_adapter.close()
@@ -537,6 +561,7 @@ class VoiceCallBridge:
             # The avatar on the call decides who answers, and so whether the answer needs a transcript first.
             entity = await self._resolve_entity()
             await self._sync_mind(entity)
+            await self._hear_with_local_model()
             adapter = self.adapter
             hears = bool(audio_wav and not user_text and adapter.hears_audio)
             delivery_hint = social_note = mirror_reg = ""
