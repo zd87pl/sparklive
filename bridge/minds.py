@@ -43,6 +43,21 @@ except ImportError:  # pragma: no cover
 AGENT_KIND = "agent-ws"  # answered by whichever program is attached on /ws/agent
 AGENT_TEST_SECONDS = 60.0  # an agent with many tools can take a while over its first reply
 
+# Agents of your own. `attach` is the bot `sparklive attach` is given; the id is the name it reports back.
+_ATTACHED_AGENTS: tuple[tuple[str, str, str, str], ...] = (
+    ("claude-code", "Claude Code", "claude", ""),
+    ("codex", "Codex", "codex", ""),
+    ("antigravity", "Google Antigravity", "antigravity", ""),
+    ("hermes", "Hermes Agent", "hermes", ""),
+    (
+        "mcp-agent",
+        "Claude Desktop / MCP Live",
+        "mcp",
+        "Claude Desktop or Google Antigravity connected via SparkLive's MCP server "
+        "(./bin/sparklive mcp --install all) can speak, gesture, show overlays, and listen to live voice turns.",
+    ),
+)
+
 # Presets. A blank `default_model` means "pick one from the endpoint's own list" (`/v1/mind/models`).
 PROVIDERS: list[dict[str, Any]] = [
     {"id": "local", "label": "This Spark", "kind": "local-glitter", "base_url": "", "key_env": "", "needs_key": False,
@@ -51,6 +66,9 @@ PROVIDERS: list[dict[str, Any]] = [
      "key_env": "ANTHROPIC_API_KEY", "needs_key": True, "default_model": "claude-haiku-5-5", "note": ""},
     {"id": "openai", "label": "OpenAI", "kind": "openai", "base_url": "https://api.openai.com/v1",
      "key_env": "OPENAI_API_KEY", "needs_key": True, "default_model": "", "note": ""},
+    {"id": "grok", "label": "xAI (Grok)", "kind": "openai", "base_url": "https://api.x.ai/v1",
+     "key_env": "XAI_API_KEY", "needs_key": True, "default_model": "",
+     "note": "Grok 4 and Grok 3 models from xAI (text, webcam vision, and optional live web/X search)."},
     {"id": "gemini", "label": "Google Gemini", "kind": "openai",
      "base_url": "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions",
      "key_env": "GEMINI_API_KEY", "needs_key": True, "default_model": "", "note": ""},
@@ -74,15 +92,18 @@ PROVIDERS: list[dict[str, Any]] = [
              "a hosted service needs Fish Audio's written license."},
     # Agents of your own. `attach` is the bot `sparklive attach` is given; the id is the name it reports back.
     *({"id": bot_id, "label": label, "kind": AGENT_KIND, "attach": bot, "base_url": "", "key_env": "", "needs_key": False,
-       "default_model": "", "note": f"It answers as itself, with everything it has where it runs: tools, connectors and "
-       f"your instructions. The first reply waits for those to load. Stop the command and {label} leaves the call."}
-      for bot_id, label, bot in (("claude-code", "Claude Code", "claude"), ("codex", "Codex", "codex"))),
+       "default_model": "", "note": custom_note or (
+           f"It answers as itself, with everything it has where it runs: tools, connectors and "
+           f"your instructions. The first reply waits for those to load. Stop the command and {label} leaves the call."
+       )}
+      for bot_id, label, bot, custom_note in _ATTACHED_AGENTS),
 ]
 _PROVIDER_BY_ID = {p["id"]: p for p in PROVIDERS}
 MODES = ("direct", "runtime")
 MOODS = ("warm", "curious", "playful", "excited", "soft", "thoughtful")  # the registers every built avatar has
 RUNTIME_KEY = "runtime"  # the secrets slot for an Enntity Runtime token
 _KEY_ENV = {**{p["id"]: p["key_env"] for p in PROVIDERS}, RUNTIME_KEY: TOKEN_ENV}
+_FALLBACK_KEY_ENV: dict[str, tuple[str, ...]] = {"grok": ("GROK_API_KEY",)}
 
 _NO_PAST = (
     "You do not remember earlier calls: what you know about this person is only what is said in this "
@@ -219,7 +240,7 @@ class MindStore:
         if "temperature" not in brain or (provider_changed and _same_number(brain["temperature"], usual_before)):
             brain["temperature"] = preset.get("temperature", 0.7)
         attached = preset["kind"] == AGENT_KIND  # an agent has no address or model here: it calls in
-        clean = {
+        clean: dict[str, Any] = {
             "mode": mode,
             "provider": provider,
             "base_url": "" if preset["needs_key"] or attached else _clean_url(brain.get("base_url")),
@@ -228,6 +249,8 @@ class MindStore:
             "max_tokens": max(16, min(4096, int(brain.get("max_tokens", 220)))),
             "runtime_url": _clean_url(brain.get("runtime_url"), schemes="wss?", field="runtime_url"),
         }
+        if not attached and bool(brain.get("live_search")):
+            clean["live_search"] = True
         if mode == "direct" and provider == "custom" and not clean["base_url"]:
             raise ValueError("a custom endpoint needs a base_url")
         mind["brain"] = clean
@@ -278,7 +301,14 @@ class MindStore:
         Where the caller chooses the address (a custom endpoint, a remote Runtime), a key goes only to the
         address it was saved for, and the environment's key only to the environment's own address.
         """
-        saved, from_env = self._keys.get(provider, ""), os.environ.get(_KEY_ENV.get(provider) or "", "")
+        provider = str(provider or "").strip().lower()
+        saved = self._keys.get(provider, "")
+        from_env = os.environ.get(_KEY_ENV.get(provider) or "", "")
+        if not from_env:
+            for alt_env in _FALLBACK_KEY_ENV.get(provider, ()):
+                from_env = os.environ.get(alt_env, "")
+                if from_env:
+                    break
         preset = _PROVIDER_BY_ID.get(provider)
         if preset and preset["needs_key"]:
             return saved or from_env
@@ -324,7 +354,7 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
     preset = _PROVIDER_BY_ID[brain.get("provider") or "local"]
     if preset["kind"] == AGENT_KIND:
         return {"kind": AGENT_KIND, "identity": identity_of(mind)}
-    return {
+    cfg: dict[str, Any] = {
         "kind": preset["kind"],
         "base_url": _address(preset, brain.get("base_url") or ""),
         "model": brain.get("model") or preset["default_model"],
@@ -333,6 +363,9 @@ def adapter_config_for(mind: dict[str, Any], store: MindStore, motions: dict[str
         "temperature": brain.get("temperature", preset.get("temperature", 0.7)),
         "max_tokens": brain.get("max_tokens", 220),
     }
+    if brain.get("live_search"):
+        cfg["live_search"] = True
+    return cfg
 
 
 def needs_before_a_call(

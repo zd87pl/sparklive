@@ -3,8 +3,10 @@
 
 Every adapter supports true token-by-token streaming AND instant mid-turn cancellation
 (`cancel_event`) so barge-in stops generation and speech in <30 ms:
-  - `OpenAISSEAdapter`: OpenAI-compatible `/v1/chat/completions` SSE
-    (Hermes, OpenClaw, Ollama, vLLM, LiteLLM, OpenAI, or Glitter's local LLM)
+  - `OpenAISSEAdapter` / `GrokSSEAdapter`: OpenAI-compatible `/v1/chat/completions` SSE
+    (xAI Grok with optional Web/X Live Search, Hermes, OpenClaw, Ollama, vLLM, LiteLLM, OpenAI, or Glitter's local LLM)
+  - `AntigravityAdapter`: Google Antigravity live voice adapter (OpenAI/Gemini SSE, Gemini Native Google Search grounding,
+    `google-antigravity` SDK, or `agy` CLI subprocess with `<think>` suppression)
   - `AnthropicSSEAdapter`: Direct Anthropic `/v1/messages` SSE
   - `FishThinkerAdapter`: Fish Audio Realtime1-Mini Thinker, a speech-in, text-out model that is sent
     the caller's own voice (`input_audio` WAV parts) in place of a transcript
@@ -18,11 +20,17 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 from dataclasses import dataclass, field
+import importlib
+import importlib.util
 import io
 import json
 import os
 import shlex
+import shutil
+import sys
+import urllib.parse
 import uuid
 from typing import Any, AsyncIterator
 import wave
@@ -102,6 +110,43 @@ class EchoAdapter(BotAdapter):
         yield BotEvent(kind="turn_end")
 
 
+def _env_flag(name: str, default: bool = False) -> bool:
+    raw = os.environ.get(name)
+    if raw is None or not raw.strip():
+        return default
+    return raw.strip().lower() in ("1", "true", "yes", "on")
+
+
+def _as_optional_bool(value: Any) -> bool | None:
+    if value is None:
+        return None
+    if isinstance(value, bool):
+        return value
+    s = str(value).strip().lower()
+    if not s:
+        return None
+    return s in ("1", "true", "yes", "on")
+
+
+def _is_xai_base_url(base_url: str) -> bool:
+    if not base_url:
+        return False
+    parsed = urllib.parse.urlsplit(base_url)
+    host = (parsed.hostname or "").lower()
+    if host == "api.x.ai" or host.endswith(".x.ai"):
+        return True
+    return "/api.x.ai/" in f"{parsed.path.lower()}/"
+
+
+def _openai_chat_endpoint(base_url: str) -> str:
+    clean = base_url.rstrip("/")
+    if clean.endswith("/chat/completions"):
+        return clean
+    if clean.endswith(("/v1", "/openai")):
+        return f"{clean}/chat/completions"
+    return f"{clean}/v1/chat/completions"
+
+
 class OpenAISSEAdapter(BotAdapter):
     """Streaming OpenAI-compatible `/v1/chat/completions` SSE backend."""
 
@@ -116,6 +161,8 @@ class OpenAISSEAdapter(BotAdapter):
         temperature: float = 0.7,
         max_tokens: int = 256,
         extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+        live_search: bool | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -124,6 +171,8 @@ class OpenAISSEAdapter(BotAdapter):
         self.temperature = temperature
         self.max_tokens = max_tokens
         self.extra_headers = dict(extra_headers or {})
+        self.extra_body = dict(extra_body or {})
+        self.live_search = live_search
         self._session: aiohttp.ClientSession | None = None
 
     async def _http(self) -> aiohttp.ClientSession:
@@ -137,11 +186,28 @@ class OpenAISSEAdapter(BotAdapter):
             self._session = None
 
     def _endpoint(self) -> str:
-        if self.base_url.endswith("/chat/completions"):
-            return self.base_url
-        if self.base_url.endswith("/v1"):
-            return f"{self.base_url}/chat/completions"
-        return f"{self.base_url}/v1/chat/completions"
+        return _openai_chat_endpoint(self.base_url)
+
+    def _wants_grok_live_search(self) -> bool:
+        if self.live_search is True:
+            return True
+        if self.live_search is False:
+            return False
+        return _is_xai_base_url(self.base_url) and _env_flag("SPARKLIVE_GROK_LIVE_SEARCH", False)
+
+    def _build_payload(self, messages: list[dict[str, Any]]) -> dict[str, Any]:
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": True,
+        }
+        if self._wants_grok_live_search():
+            payload["search_parameters"] = {"mode": "auto"}
+        if self.extra_body:
+            payload.update(self.extra_body)
+        return payload
 
     async def stream_turn(
         self,
@@ -178,13 +244,7 @@ class OpenAISSEAdapter(BotAdapter):
         headers = {"Content-Type": "application/json", **self.extra_headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-            "stream": True,
-        }
+        payload = self._build_payload(messages)
         http = await self._http()
         try:
             async with http.post(self._endpoint(), json=payload, headers=headers) as resp:
@@ -226,6 +286,41 @@ class OpenAISSEAdapter(BotAdapter):
             raise
         except Exception as exc:
             yield BotEvent(kind="error", error=str(exc))
+
+
+class GrokSSEAdapter(OpenAISSEAdapter):
+    """Streaming xAI Grok `/v1/chat/completions` SSE adapter with optional live Web & X search."""
+
+    name = "grok"
+
+    def __init__(
+        self,
+        base_url: str = "https://api.x.ai/v1",
+        model: str = "grok-3-fast",
+        api_key: str = "",
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        temperature: float = 0.7,
+        max_tokens: int = 256,
+        extra_headers: dict[str, str] | None = None,
+        extra_body: dict[str, Any] | None = None,
+        live_search: bool | None = None,
+    ) -> None:
+        super().__init__(
+            base_url=base_url,
+            model=model,
+            api_key=api_key,
+            system_prompt=system_prompt,
+            temperature=temperature,
+            max_tokens=max_tokens,
+            extra_headers=extra_headers,
+            extra_body=extra_body,
+            live_search=live_search,
+        )
+
+    def _wants_grok_live_search(self) -> bool:
+        if self.live_search is not None:
+            return self.live_search
+        return _env_flag("SPARKLIVE_GROK_LIVE_SEARCH", False)
 
 
 THINKER_MODEL = "fishaudio/realtime1-mini-thinker"
@@ -891,6 +986,632 @@ class CodexAdapter(BotAdapter):
                 proc.terminate()
 
 
+GEMINI_OPENAI_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_NATIVE_BASE_URL = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_ANTIGRAVITY_MODEL = "gemini-2.5-flash"
+
+
+def _load_antigravity_sdk() -> Any | None:
+    """Dynamically load `google.antigravity` if installed (never bare stdlib `antigravity`)."""
+    mod = sys.modules.get("google.antigravity")
+    if mod is not None:
+        return mod
+    try:
+        spec = importlib.util.find_spec("google.antigravity")
+    except (ImportError, ModuleNotFoundError, ValueError):
+        return None
+    if spec is None:
+        return None
+    try:
+        return importlib.import_module("google.antigravity")
+    except Exception:
+        return None
+
+
+def _split_snapshot_data_url(snapshot_b64: str) -> tuple[str, str]:
+    if snapshot_b64.startswith("data:") and "," in snapshot_b64:
+        header, raw = snapshot_b64.split(",", 1)
+        mime = header[5:].split(";", 1)[0].strip() or "image/jpeg"
+        return mime, raw
+    return "image/jpeg", snapshot_b64
+
+
+class AntigravityAdapter(BotAdapter):
+    """Streaming Google Antigravity live voice adapter with outside-world tools & search grounding.
+
+    Supports four execution backends:
+      1. Explicit or installed `agy` CLI subprocess (`binary` or `shutil.which("agy")`).
+      2. OpenAI-compatible SSE endpoint (`base_url` / `ANTIGRAVITY_OPENAI_URL` / `ANTIGRAVITY_API_URL`,
+         e.g. LiteRT, Ollama, or local Antigravity proxy, or Gemini OpenAI endpoint with `GEMINI_API_KEY`).
+      3. Gemini Native `streamGenerateContent?alt=sse` with Google Search grounding (`tools=[{"google_search": {}}]`)
+         when `enable_search=True` or `SPARKLIVE_GEMINI_GROUNDING=1`.
+      4. `google-antigravity` Python SDK (`google.antigravity.Agent`) when installed.
+    """
+
+    name = "antigravity"
+
+    def __init__(
+        self,
+        *,
+        base_url: str = "",
+        api_key: str | None = None,
+        model: str = "",
+        binary: str = "",
+        cwd: str | None = None,
+        extra_args: list[str] | None = None,
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        temperature: float = 0.7,
+        max_tokens: int = 320,
+        enable_search: bool | None = None,
+        use_sdk: bool | None = None,
+    ) -> None:
+        resolved_url = (
+            str(base_url).strip()
+            if base_url
+            else (
+                os.environ.get("ANTIGRAVITY_OPENAI_URL", "").strip()
+                or os.environ.get("ANTIGRAVITY_API_URL", "").strip()
+            )
+        )
+        self.base_url = resolved_url.rstrip("/")
+        if api_key is not None:
+            self.api_key = str(api_key)
+        else:
+            self.api_key = (
+                os.environ.get("GEMINI_API_KEY", "").strip()
+                or os.environ.get("GOOGLE_API_KEY", "").strip()
+            )
+        raw_model = str(model or os.environ.get("SPARKLIVE_ANTIGRAVITY_MODEL", "")).strip()
+        self.model = raw_model if raw_model not in ("", "default") else DEFAULT_ANTIGRAVITY_MODEL
+        self.binary = str(binary or "").strip()
+        self.cwd = cwd
+        self.extra_args = list(extra_args or [])
+        self.system_prompt = system_prompt
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.enable_search = (
+            bool(enable_search)
+            if enable_search is not None
+            else _env_flag("SPARKLIVE_GEMINI_GROUNDING", False)
+        )
+        self.use_sdk = use_sdk
+        self._session: aiohttp.ClientSession | None = None
+        self._active_proc: asyncio.subprocess.Process | None = None
+
+    async def _http(self) -> aiohttp.ClientSession:
+        if self._session is None or self._session.closed:
+            self._session = aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=120))
+        return self._session
+
+    async def notify_barge_in(self) -> None:
+        proc = self._active_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+
+    async def close(self) -> None:
+        await self.notify_barge_in()
+        if self._session and not self._session.closed:
+            await self._session.close()
+            self._session = None
+
+    def _resolve_cli_binary(self, *, auto_discover: bool = True) -> str:
+        if self.binary:
+            if os.path.sep in self.binary or (os.path.altsep and os.path.altsep in self.binary):
+                return self.binary if (os.path.isfile(self.binary) and os.access(self.binary, os.X_OK)) else ""
+            return shutil.which(self.binary) or ""
+        if auto_discover:
+            return shutil.which("agy") or ""
+        return ""
+
+    def _gemini_native_base(self) -> str:
+        if not self.base_url:
+            return GEMINI_NATIVE_BASE_URL
+        clean = self.base_url.rstrip("/")
+        for suffix in ("/openai/chat/completions", "/openai"):
+            if clean.endswith(suffix):
+                return clean[: -len(suffix)]
+        return clean
+
+    def _uses_gemini_native_for_url(self) -> bool:
+        if not self.enable_search:
+            return False
+        low = self.base_url.lower()
+        if "generativelanguage.googleapis.com" in low:
+            return True
+        return "/v1beta" in low and not low.endswith(("/openai", "/chat/completions"))
+
+    @staticmethod
+    def _extract_gemini_text(obj: Any) -> str:
+        if not isinstance(obj, dict):
+            return ""
+        pieces: list[str] = []
+        for cand in obj.get("candidates") or []:
+            if not isinstance(cand, dict):
+                continue
+            content = cand.get("content") or {}
+            if not isinstance(content, dict):
+                continue
+            for part in content.get("parts") or []:
+                if isinstance(part, dict) and not part.get("thought") and isinstance(part.get("text"), str):
+                    pieces.append(part["text"])
+        return "".join(pieces)
+
+    async def _stream_openai_sse(
+        self,
+        target_url: str,
+        user_text: str,
+        *,
+        sys_text: str,
+        history: list[dict[str, str]] | None,
+        snapshot_b64: str | None,
+        cancel_event: asyncio.Event | None,
+    ) -> AsyncIterator[BotEvent]:
+        messages: list[dict[str, Any]] = [{"role": "system", "content": sys_text}]
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        if snapshot_b64:
+            url = snapshot_b64 if snapshot_b64.startswith("data:") else f"data:image/jpeg;base64,{snapshot_b64}"
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": url}},
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": user_text})
+
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["Authorization"] = f"Bearer {self.api_key}"
+        payload = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+            "stream": True,
+        }
+        spoken = SpokenTextFilter()
+        http = await self._http()
+        try:
+            async with http.post(_openai_chat_endpoint(target_url), json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_body = (await resp.text())[:300]
+                    yield BotEvent(kind="error", error=f"antigravity HTTP {resp.status}: {err_body}")
+                    return
+                ctype = (resp.content_type or "").lower()
+                if "event-stream" not in ctype:
+                    data = await resp.json(content_type=None)
+                    raw_txt = (((data.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+                    out = spoken.push(str(raw_txt)) + spoken.flush()
+                    if out:
+                        yield BotEvent(kind="text_delta", text=out)
+                    yield BotEvent(kind="turn_end")
+                    return
+                async for raw_line in resp.content:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        err = chunk["error"]
+                        yield BotEvent(kind="error", error=str(err.get("message") if isinstance(err, dict) else err))
+                        return
+                    choices = chunk.get("choices") or [] if isinstance(chunk, dict) else []
+                    if not choices:
+                        continue
+                    delta = choices[0].get("delta") or {}
+                    content = delta.get("content")
+                    if isinstance(content, str) and content:
+                        out = spoken.push(content)
+                        if out:
+                            yield BotEvent(kind="text_delta", text=out)
+                tail = spoken.flush()
+                if tail:
+                    yield BotEvent(kind="text_delta", text=tail)
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
+
+    async def _stream_gemini_native(
+        self,
+        user_text: str,
+        *,
+        sys_text: str,
+        history: list[dict[str, str]] | None,
+        snapshot_b64: str | None,
+        cancel_event: asyncio.Event | None,
+    ) -> AsyncIterator[BotEvent]:
+        contents: list[dict[str, Any]] = []
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                g_role = "model" if role == "assistant" else "user"
+                contents.append({"role": g_role, "parts": [{"text": content}]})
+
+        user_parts: list[dict[str, Any]] = []
+        if snapshot_b64:
+            mime_type, raw_b64 = _split_snapshot_data_url(snapshot_b64)
+            user_parts.append({"inline_data": {"mime_type": mime_type, "data": raw_b64}})
+        user_parts.append({"text": user_text})
+        contents.append({"role": "user", "parts": user_parts})
+
+        payload: dict[str, Any] = {
+            "system_instruction": {"parts": [{"text": sys_text}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_tokens,
+            },
+        }
+        if self.enable_search:
+            payload["tools"] = [{"google_search": {}}]
+
+        model_path = self.model if self.model.startswith("models/") else f"models/{self.model}"
+        endpoint = f"{self._gemini_native_base()}/{model_path}:streamGenerateContent?alt=sse"
+        headers = {"Content-Type": "application/json"}
+        if self.api_key:
+            headers["x-goog-api-key"] = self.api_key
+
+        spoken = SpokenTextFilter()
+        http = await self._http()
+        try:
+            async with http.post(endpoint, json=payload, headers=headers) as resp:
+                if resp.status != 200:
+                    err_body = (await resp.text())[:300]
+                    yield BotEvent(kind="error", error=f"gemini HTTP {resp.status}: {err_body}")
+                    return
+                ctype = (resp.content_type or "").lower()
+                if "event-stream" not in ctype:
+                    data = await resp.json(content_type=None)
+                    items = data if isinstance(data, list) else [data]
+                    raw_txt = "".join(self._extract_gemini_text(it) for it in items)
+                    out = spoken.push(raw_txt) + spoken.flush()
+                    if out:
+                        yield BotEvent(kind="text_delta", text=out)
+                    yield BotEvent(kind="turn_end")
+                    return
+                async for raw_line in resp.content:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    line = raw_line.decode("utf-8", errors="replace").strip()
+                    if not line.startswith("data:"):
+                        continue
+                    data_str = line[5:].strip()
+                    if not data_str or data_str == "[DONE]":
+                        break
+                    try:
+                        chunk = json.loads(data_str)
+                    except json.JSONDecodeError:
+                        continue
+                    if isinstance(chunk, dict) and chunk.get("error"):
+                        err = chunk["error"]
+                        yield BotEvent(kind="error", error=str(err.get("message") if isinstance(err, dict) else err))
+                        return
+                    piece = self._extract_gemini_text(chunk)
+                    if piece:
+                        out = spoken.push(piece)
+                        if out:
+                            yield BotEvent(kind="text_delta", text=out)
+                tail = spoken.flush()
+                if tail:
+                    yield BotEvent(kind="text_delta", text=tail)
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
+
+    async def _stream_cli(
+        self,
+        exe: str,
+        user_text: str,
+        *,
+        sys_text: str,
+        history: list[dict[str, str]] | None,
+        snapshot_b64: str | None,
+        cancel_event: asyncio.Event | None,
+    ) -> AsyncIterator[BotEvent]:
+        ctx_lines = [sys_text]
+        for turn in (history or [])[-6:]:
+            if turn.get("role") in ("user", "assistant") and turn.get("content"):
+                role_label = "User" if turn["role"] == "user" else "Assistant"
+                ctx_lines.append(f"{role_label}: {turn['content']}")
+        if snapshot_b64:
+            ctx_lines.append("[Camera snapshot attached by caller]")
+        ctx_lines.append(f"User: {user_text}")
+        prompt = "\n".join(ctx_lines)
+
+        cmd = [exe, *self.extra_args, prompt] if self.extra_args else [exe, "-p", prompt]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=self.cwd,
+            limit=4 * 1024 * 1024,
+        )
+        self._active_proc = proc
+        assert proc.stdout is not None
+        spoken = SpokenTextFilter()
+        decoder = codecs.getincrementaldecoder("utf-8")("replace")
+        stream_mode: str | None = None
+        line_buf = ""
+        emitted = False
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    return
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.read(256), timeout=0.15)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
+                if not raw:
+                    break
+                piece = decoder.decode(raw, final=False)
+                if stream_mode is None:
+                    line_buf += piece
+                    stripped = line_buf.lstrip()
+                    if not stripped:
+                        continue
+                    stream_mode = "jsonl" if stripped.startswith("{") else "text"
+                    if stream_mode == "text":
+                        out = spoken.push(line_buf)
+                        line_buf = ""
+                        if out:
+                            emitted = True
+                            yield BotEvent(kind="text_delta", text=out)
+                        continue
+                elif stream_mode == "text":
+                    out = spoken.push(piece)
+                    if out:
+                        emitted = True
+                        yield BotEvent(kind="text_delta", text=out)
+                    continue
+                else:
+                    line_buf += piece
+
+                if stream_mode == "jsonl":
+                    while "\n" in line_buf:
+                        one_line, line_buf = line_buf.split("\n", 1)
+                        one_line = one_line.strip()
+                        if not one_line:
+                            continue
+                        try:
+                            evt = json.loads(one_line)
+                        except json.JSONDecodeError:
+                            out = spoken.push(one_line + "\n")
+                            if out:
+                                emitted = True
+                                yield BotEvent(kind="text_delta", text=out)
+                            continue
+                        if isinstance(evt, dict):
+                            if evt.get("error"):
+                                yield BotEvent(kind="error", error=str(evt["error"]))
+                                return
+                            txt = evt.get("delta") or evt.get("text") or evt.get("content") or ""
+                            if isinstance(txt, str) and txt:
+                                out = spoken.push(txt)
+                                if out:
+                                    emitted = True
+                                    yield BotEvent(kind="text_delta", text=out)
+
+            rem = decoder.decode(b"", final=True)
+            if stream_mode == "jsonl":
+                final_line = (line_buf + rem).strip()
+                if final_line:
+                    try:
+                        evt = json.loads(final_line)
+                        if isinstance(evt, dict) and evt.get("error"):
+                            yield BotEvent(kind="error", error=str(evt["error"]))
+                            return
+                        txt = (evt.get("delta") or evt.get("text") or evt.get("content") or "") if isinstance(evt, dict) else ""
+                        if isinstance(txt, str) and txt:
+                            out = spoken.push(txt)
+                            if out:
+                                emitted = True
+                                yield BotEvent(kind="text_delta", text=out)
+                    except json.JSONDecodeError:
+                        out = spoken.push(final_line)
+                        if out:
+                            emitted = True
+                            yield BotEvent(kind="text_delta", text=out)
+            elif rem:
+                out = spoken.push(rem)
+                if out:
+                    emitted = True
+                    yield BotEvent(kind="text_delta", text=out)
+
+            tail = spoken.flush()
+            if tail:
+                emitted = True
+                yield BotEvent(kind="text_delta", text=tail)
+
+            rc = await proc.wait()
+            if rc not in (0, None) and not emitted:
+                err_txt = ""
+                if proc.stderr is not None:
+                    err_txt = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()[:300]
+                yield BotEvent(kind="error", error=err_txt or f"agy exited ({rc})")
+                return
+            yield BotEvent(kind="turn_end")
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+            if proc.returncode is None:
+                proc.terminate()
+
+    async def _stream_sdk(
+        self,
+        sdk: Any,
+        user_text: str,
+        *,
+        sys_text: str,
+        history: list[dict[str, str]] | None,
+        snapshot_b64: str | None,
+        cancel_event: asyncio.Event | None,
+    ) -> AsyncIterator[BotEvent]:
+        agent_cls = getattr(sdk, "Agent", None)
+        config_cls = getattr(sdk, "LocalAgentConfig", None)
+        if agent_cls is None:
+            yield BotEvent(kind="error", error="google.antigravity SDK does not expose Agent")
+            return
+        ctx_parts: list[str] = []
+        for turn in (history or [])[-6:]:
+            if turn.get("role") in ("user", "assistant") and turn.get("content"):
+                role_label = "User" if turn["role"] == "user" else "Assistant"
+                ctx_parts.append(f"{role_label}: {turn['content']}")
+        if snapshot_b64:
+            ctx_parts.append("[Camera snapshot attached by caller]")
+        ctx_parts.append(user_text)
+        prompt = "\n".join(ctx_parts)
+
+        spoken = SpokenTextFilter()
+        try:
+            cfg = config_cls(system_instructions=sys_text) if callable(config_cls) else None
+            mgr = agent_cls(cfg) if cfg is not None else agent_cls()
+            async with mgr as agent:
+                response = await agent.chat(prompt)
+                async for token in response:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    if token:
+                        out = spoken.push(str(token))
+                        if out:
+                            yield BotEvent(kind="text_delta", text=out)
+            tail = spoken.flush()
+            if tail:
+                yield BotEvent(kind="text_delta", text=tail)
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        if cancel_event and cancel_event.is_set():
+            return
+        sys_text = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
+
+        # 1. Explicit CLI binary requested by caller
+        if self.binary:
+            exe = self._resolve_cli_binary(auto_discover=False)
+            if not exe:
+                yield BotEvent(
+                    kind="error",
+                    error=f"Antigravity CLI binary not found or not executable: {self.binary}",
+                )
+                return
+            async for ev in self._stream_cli(
+                exe, user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+            ):
+                yield ev
+            return
+
+        # 2. Explicit base_url / ANTIGRAVITY_OPENAI_URL / ANTIGRAVITY_API_URL
+        if self.base_url:
+            if self._uses_gemini_native_for_url():
+                async for ev in self._stream_gemini_native(
+                    user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+                ):
+                    yield ev
+            else:
+                async for ev in self._stream_openai_sse(
+                    self.base_url,
+                    user_text,
+                    sys_text=sys_text,
+                    history=history,
+                    snapshot_b64=snapshot_b64,
+                    cancel_event=cancel_event,
+                ):
+                    yield ev
+            return
+
+        # 3. Explicit SDK preference
+        if self.use_sdk is True:
+            sdk = _load_antigravity_sdk()
+            if sdk is not None:
+                async for ev in self._stream_sdk(
+                    sdk, user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+                ):
+                    yield ev
+                return
+
+        # 4. GEMINI_API_KEY / GOOGLE_API_KEY (OpenAI SSE or Gemini Native with Google Search grounding)
+        if self.api_key:
+            if self.enable_search:
+                async for ev in self._stream_gemini_native(
+                    user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+                ):
+                    yield ev
+            else:
+                async for ev in self._stream_openai_sse(
+                    GEMINI_OPENAI_URL,
+                    user_text,
+                    sys_text=sys_text,
+                    history=history,
+                    snapshot_b64=snapshot_b64,
+                    cancel_event=cancel_event,
+                ):
+                    yield ev
+            return
+
+        # 5. Auto-detected `google.antigravity` Python SDK
+        if self.use_sdk is not False:
+            sdk = _load_antigravity_sdk()
+            if sdk is not None:
+                async for ev in self._stream_sdk(
+                    sdk, user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+                ):
+                    yield ev
+                return
+
+        # 6. Auto-detected `agy` CLI on PATH
+        exe = self._resolve_cli_binary(auto_discover=True)
+        if exe:
+            async for ev in self._stream_cli(
+                exe, user_text, sys_text=sys_text, history=history, snapshot_b64=snapshot_b64, cancel_event=cancel_event
+            ):
+                yield ev
+            return
+
+        # 7. Clean setup error when nothing is configured
+        yield BotEvent(
+            kind="error",
+            error=(
+                "Google Antigravity is not configured: set GEMINI_API_KEY or ANTIGRAVITY_OPENAI_URL, "
+                "install the agy CLI / google-antigravity SDK, or connect Antigravity via MCP "
+                "(./bin/sparklive mcp --install antigravity)."
+            ),
+        )
+
+
 class AgentWSAdapter(BotAdapter):
     """Thin 5-event bidirectional WebSocket adapter for custom personal bots & daemons.
 
@@ -1007,12 +1728,18 @@ class AgentWSAdapter(BotAdapter):
             self._turn_queues.pop(turn_id, None)
 
 
-def _configured_key(cfg: dict[str, Any], usual_env: str) -> str:
+def _configured_key(cfg: dict[str, Any], usual_env: str, fallback_envs: tuple[str, ...] = ()) -> str:
     """The key a config asks for. One that names its key, even an empty one, is never given the
     environment's: where it points may be a caller's choice, and that key is the box owner's."""
     if "api_key" in cfg:
         return str(cfg.get("api_key") or "")
-    return os.environ.get(str(cfg.get("api_key_env") or usual_env), "")
+    if cfg.get("api_key_env"):
+        return os.environ.get(str(cfg["api_key_env"]), "")
+    for env_name in (usual_env, *fallback_envs):
+        val = os.environ.get(env_name, "")
+        if val:
+            return val
+    return ""
 
 
 THINKER_KINDS = ("fish-thinker", "fish_thinker", "thinker", "realtime1-mini-thinker")
@@ -1050,15 +1777,32 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             temperature=float(cfg.get("temperature", 0.7)),
             max_tokens=int(cfg.get("max_tokens", 256)),
         )
-    if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
-        api_key = _configured_key(cfg, "OPENAI_API_KEY")
-        return OpenAISSEAdapter(
-            base_url=str(cfg.get("base_url") or "https://api.openai.com/v1"),
-            model=str(cfg.get("model") or "gpt-4o-mini"),
+    if kind in ("grok", "xai"):
+        api_key = _configured_key(cfg, "XAI_API_KEY", ("GROK_API_KEY",))
+        return GrokSSEAdapter(
+            base_url=str(cfg.get("base_url") or "https://api.x.ai/v1"),
+            model=str(cfg.get("model") or "grok-3-fast"),
             api_key=api_key,
             system_prompt=sys_prompt,
             temperature=float(cfg.get("temperature", 0.7)),
             max_tokens=int(cfg.get("max_tokens", 256)),
+            extra_body=cfg.get("extra_body") if isinstance(cfg.get("extra_body"), dict) else None,
+            live_search=_as_optional_bool(cfg.get("live_search")),
+        )
+    if kind in ("openai", "openai-sse", "openai_sse", "hermes", "openclaw", "ollama", "vllm"):
+        base_url = str(cfg.get("base_url") or "https://api.openai.com/v1")
+        is_xai = _is_xai_base_url(base_url)
+        api_key = _configured_key(cfg, "XAI_API_KEY" if is_xai else "OPENAI_API_KEY", ("GROK_API_KEY",) if is_xai else ())
+        default_model = "grok-3-fast" if is_xai else "gpt-4o-mini"
+        return OpenAISSEAdapter(
+            base_url=base_url,
+            model=str(cfg.get("model") or default_model),
+            api_key=api_key,
+            system_prompt=sys_prompt,
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_tokens=int(cfg.get("max_tokens", 256)),
+            extra_body=cfg.get("extra_body") if isinstance(cfg.get("extra_body"), dict) else None,
+            live_search=_as_optional_bool(cfg.get("live_search")),
         )
     if kind in THINKER_KINDS:
         thinking = cfg["thinking"] if "thinking" in cfg else os.environ.get("SPARKLIVE_THINKER_THINKING", "")
@@ -1091,6 +1835,24 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             cwd=cfg.get("cwd") or None,
             extra_args=list(extra or []),
             system_prompt=sys_prompt,
+        )
+    if kind in ("antigravity", "agy", "google-antigravity", "google_antigravity"):
+        extra = cfg.get("extra_args")
+        if isinstance(extra, str):
+            extra = shlex.split(extra)
+        api_key = _configured_key(cfg, "GEMINI_API_KEY", ("GOOGLE_API_KEY",))
+        enable_search = _as_optional_bool(cfg.get("enable_search") if "enable_search" in cfg else cfg.get("live_search"))
+        return AntigravityAdapter(
+            base_url=str(cfg.get("base_url") or ""),
+            api_key=api_key,
+            model=str(cfg.get("model") or ""),
+            binary=str(cfg.get("binary") or ""),
+            cwd=cfg.get("cwd") or None,
+            extra_args=list(extra or []),
+            system_prompt=sys_prompt,
+            temperature=float(cfg.get("temperature", 0.7)),
+            max_tokens=int(cfg.get("max_tokens", 320)),
+            enable_search=enable_search,
         )
     if kind == "codex":
         extra = cfg.get("extra_args")
