@@ -509,6 +509,19 @@ def build_prompt(messages: Any, tokenizer: Any, encoder: Any, meta: dict[str, An
                 kind = str(part.get("type") or "").lower() if isinstance(part, dict) else ""
                 if kind in ("text", "input_text") and part.get("text"):
                     spans.append(_text_of(str(part["text"])))
+                elif kind in ("image_url", "input_image", "image"):
+                    img_val = part.get("image_url")
+                    url = img_val.get("url", "") if isinstance(img_val, dict) else str(img_val or part.get("data") or "")
+                    if url.startswith("data:") or (url and not url.startswith(("http://", "https://"))):
+                        try:
+                            from bridge.screen_vision import perceive_screen_b64_sync
+
+                            digest = perceive_screen_b64_sync(url)
+                            if digest:
+                                prefix = "\n" if spans else ""
+                                spans.append(f"{prefix}{_text_of(digest)}\n")
+                        except Exception:
+                            pass
                 elif kind == "input_audio":
                     if role != "user":
                         raise ValueError("only user messages accept audio")

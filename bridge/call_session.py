@@ -23,6 +23,7 @@ import math
 import os
 import struct
 import time
+from urllib.parse import urlsplit
 import wave
 from typing import Any
 
@@ -182,16 +183,24 @@ class VoiceCallBridge:
         self._energy_posts: set[asyncio.Task] = set()
         self.history: list[dict[str, str]] = []
         self.call_clients: set[web.WebSocketResponse] = set()
+        self.cross_site_call_clients: set[web.WebSocketResponse] = set()
         self.vad = EnergyVAD()
         self._http: aiohttp.ClientSession | None = None
         self._turn_task: asyncio.Task | None = None
         self._cancel_event: asyncio.Event | None = None
         self._latest_cam_b64: str = ""
         self._latest_cam_at: float = 0.0
+        self._latest_screen_b64: str = ""
+        self._latest_screen_at: float = 0.0
+        self._latest_screen_dims: tuple[int, int] = (0, 0)
+        self._last_screen_ocr_at: float = 0.0
+        self._screen_ocr_in_flight: bool = False
         self._last_vision_scored_at: float = 0.0
         self._vision_in_flight: bool = False
         self._turn_lock = asyncio.Lock()
         self.minds: Any = None  # bridge.minds.MindStore, set by mount_mind_routes
+        self.memory_store: Any = None  # bridge.memory.MemoryStore, set by mount_memory_routes
+        self.copilot: Any = None  # bridge.copilot.CopilotRuntime, set by mount_copilot_routes
         self.motions_for: Any = None  # slug -> motion inventory (studio), set by the gateway
         self._mind_sig: tuple[Any, ...] | None = None
         self._config_without_mind: dict[str, Any] | None = None
@@ -253,7 +262,18 @@ class VoiceCallBridge:
         safe["agent_ws_info"] = self.agent_ws.agent_info
         safe["active_adapter"] = self.adapter.name
         safe["call_clients"] = len(self.call_clients)
+        safe["copilot_enabled"] = bool(self.copilot and self.copilot.enabled)
+        safe["screen_active"] = bool(self._latest_screen_b64 and (time.time() - self._latest_screen_at) <= 30.0)
         return safe
+
+    def screen_status(self) -> dict[str, Any]:
+        now = time.time()
+        return {
+            "screen_active": bool(self._latest_screen_b64 and (now - self._latest_screen_at) <= 30.0),
+            "screen_age_sec": round(now - self._latest_screen_at, 1) if self._latest_screen_at else None,
+            "screen_dims": list(self._latest_screen_dims),
+            "camera_active": bool(self._latest_cam_b64 and (now - self._latest_cam_at) <= 15.0),
+        }
 
     async def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
         await self.barge_in(reason="config_change")
@@ -329,10 +349,13 @@ class VoiceCallBridge:
             await self._use_config(restored)
 
     async def broadcast(self, payload: dict[str, Any]) -> None:
+        is_copilot_msg = str(payload.get("type") or "").startswith("copilot.")
         dead: list[web.WebSocketResponse] = []
         for ws in list(self.call_clients):
             if ws.closed:
                 dead.append(ws)
+                continue
+            if is_copilot_msg and ws in self.cross_site_call_clients:
                 continue
             try:
                 await ws.send_json(payload)
@@ -340,6 +363,7 @@ class VoiceCallBridge:
                 dead.append(ws)
         for ws in dead:
             self.call_clients.discard(ws)
+            self.cross_site_call_clients.discard(ws)
 
     async def _resolve_entity(self) -> str:
         ent = str(self.config.get("entity") or "").strip()
@@ -360,6 +384,8 @@ class VoiceCallBridge:
         return "default"
 
     async def barge_in(self, *, reason: str = "user_interrupt") -> None:
+        if self.copilot is not None:
+            self.copilot.cancel_all_approvals(reason=reason)
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
@@ -374,20 +400,138 @@ class VoiceCallBridge:
             pass
         await self.broadcast({"type": "call.barge_in", "reason": reason})
 
-    async def ingest_mic_pcm16k(self, pcm_bytes: bytes) -> None:
+    async def speak_approval_prompt(self, text: str) -> None:
+        """Speak a concise permission prompt while a Co-Pilot turn pauses for human approval."""
+        clean = str(text or "").strip()
+        if not clean:
+            return
+        entity = await self._resolve_entity()
+        await self.broadcast({"type": "assistant.text_delta", "text": f" {clean}"})
+        was_idle = self.hub is not None and not getattr(self.hub, "speaking_hint", False)
+        try:
+            http = await self._session()
+            async with http.post(
+                f"{self.engine_url}/v1/live/speak",
+                json={
+                    "entity": entity,
+                    "text": clean,
+                    "voice_register": "curious",
+                    "mood": "curious",
+                    "queue": True,
+                },
+                timeout=aiohttp.ClientTimeout(total=10.0),
+            ) as sr:
+                if sr.status == 200 and was_idle and self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                    self.hub.trim_idle_for_speech_onset()
+        except Exception:
+            pass
+
+    def _snapshot_pending_approval_ids(self) -> set[str]:
+        if self.copilot is None:
+            return set()
+        return {str(p["approval_id"]) for p in self.copilot.pending_approvals_public() if p.get("approval_id")}
+
+    async def _handle_voice_approval_utterance(
+        self,
+        wav_bytes: bytes,
+        *,
+        target_approval_ids: set[str] | None = None,
+    ) -> None:
+        """Transcribe a spoken reply while a Co-Pilot permission card is waiting."""
+        from .copilot import classify_voice_approval
+
+        try:
+            http = await self._session()
+            async with http.post(
+                f"{self.engine_url}/v1/audio/transcriptions",
+                data=wav_bytes,
+                headers={"Content-Type": "audio/wav"},
+                timeout=aiohttp.ClientTimeout(total=12.0),
+            ) as r:
+                if r.status != 200:
+                    return
+                stt = await r.json()
+            heard = str(stt.get("text") or "").strip()
+        except Exception:
+            return
+        if not heard:
+            return
+        await self.broadcast({"type": "user.transcript", "text": heard})
+        voice_dec = classify_voice_approval(heard)
+        if voice_dec is not None:
+            if self.copilot is not None and self.copilot.has_pending_approval():
+                self.copilot.try_resolve_latest_by_voice(heard, allowed_ids=target_approval_ids)
+            # Even if a concurrent UI click already resolved `target_approval_ids` while STT ran,
+            # an affirmative/negative reply ("Yes, go ahead" / "No") must never trigger a redirect turn!
+            return
+        # Not an approval/denial: user redirected mid-flow, so interrupt and run the new instruction!
+        await self.barge_in(reason="voice_redirect")
+        self._launch_turn(text=heard, attach_screen=True)
+
+    async def ingest_mic_pcm16k(self, pcm_bytes: bytes, *, allow_approval: bool = True) -> None:
         """Feed live 16 kHz mono int16 mic PCM (from WebRTC uplink or `/ws/call`)."""
         events = self.vad.push_pcm(pcm_bytes)
         for kind, data in events:
             if kind == "speech_start":
-                # Instant barge-in if avatar is speaking or a turn is in flight
                 speaking = bool(getattr(self.hub, "speaking_hint", False)) if self.hub else False
-                if speaking or (self._turn_task and not self._turn_task.done()):
+                waiting_approval = bool(allow_approval and self.copilot is not None and self.copilot.has_pending_approval())
+                if waiting_approval and not speaking:
+                    await self.broadcast({"type": "user.speech_start"})
+                elif speaking or (self._turn_task and not self._turn_task.done()):
                     await self.barge_in(reason="mic_barge_in")
                 else:
                     await self.broadcast({"type": "user.speech_start"})
             elif kind == "utterance":
                 wav_bytes = pcm16k_to_wav(data, 16000)
-                self._launch_turn(audio_wav=wav_bytes)
+                if allow_approval and self.copilot is not None and self.copilot.has_pending_approval():
+                    snap_ids = self._snapshot_pending_approval_ids()
+                    asyncio.create_task(self._handle_voice_approval_utterance(wav_bytes, target_approval_ids=snap_ids))
+                else:
+                    self._launch_turn(audio_wav=wav_bytes)
+
+    async def ingest_screen_frame(
+        self,
+        jpeg_b64: str,
+        *,
+        width: int = 0,
+        height: int = 0,
+        motion_score: float = 0.0,
+    ) -> None:
+        """Ingest a live desktop/window screen frame (`getDisplayMedia`) for Skydive Co-Pilot vision."""
+        clean = jpeg_b64.split(",", 1)[1] if jpeg_b64.startswith("data:") and "," in jpeg_b64 else jpeg_b64
+        if not clean or len(clean) > 3_500_000:
+            return
+        self._latest_screen_b64 = clean
+        now = time.time()
+        self._latest_screen_at = now
+        if width > 0 and height > 0:
+            self._latest_screen_dims = (int(width), int(height))
+        _ = motion_score
+        kind = str(self.config.get("kind") or "local-glitter").strip().lower()
+        if (
+            kind in LOCAL_KINDS
+            or "thinker" in kind
+            or kind in ("ollama", "vllm")
+        ) and not self._screen_ocr_in_flight and (now - self._last_screen_ocr_at) >= 1.8:
+            self._last_screen_ocr_at = now
+            asyncio.create_task(self._warm_screen_ocr(clean))
+
+    def clear_screen_frame(self) -> None:
+        """Immediately clear cached screen frame when the user stops sharing their screen."""
+        self._latest_screen_b64 = ""
+        self._latest_screen_at = 0.0
+        self._latest_screen_dims = (0, 0)
+
+    async def _warm_screen_ocr(self, jpeg_b64: str) -> None:
+        self._screen_ocr_in_flight = True
+        try:
+            from .screen_vision import perceive_screen_b64
+
+            await perceive_screen_b64(jpeg_b64)
+        except Exception:
+            pass
+        finally:
+            self._screen_ocr_in_flight = False
 
     async def ingest_camera_frame(self, jpeg_b64: str, *, motion_score: float = 0.0) -> None:
         clean = jpeg_b64.split(",", 1)[1] if jpeg_b64.startswith("data:") and "," in jpeg_b64 else jpeg_b64
@@ -530,7 +674,14 @@ class VoiceCallBridge:
             pass
         return ""
 
-    def _launch_turn(self, *, text: str = "", audio_wav: bytes | None = None, attach_camera: bool = False) -> asyncio.Task:
+    def _launch_turn(
+        self,
+        *,
+        text: str = "",
+        audio_wav: bytes | None = None,
+        attach_camera: bool = False,
+        attach_screen: bool = False,
+    ) -> asyncio.Task:
         if self._cancel_event is not None:
             self._cancel_event.set()
         if self._turn_task and not self._turn_task.done():
@@ -538,7 +689,13 @@ class VoiceCallBridge:
         cancel_ev = asyncio.Event()
         self._cancel_event = cancel_ev
         task = asyncio.create_task(
-            self.run_turn(text=text, audio_wav=audio_wav, attach_camera=attach_camera, cancel_event=cancel_ev)
+            self.run_turn(
+                text=text,
+                audio_wav=audio_wav,
+                attach_camera=attach_camera,
+                attach_screen=attach_screen,
+                cancel_event=cancel_ev,
+            )
         )
         self._turn_task = task
         return task
@@ -549,6 +706,7 @@ class VoiceCallBridge:
         text: str = "",
         audio_wav: bytes | None = None,
         attach_camera: bool = False,
+        attach_screen: bool = False,
         cancel_event: asyncio.Event | None = None,
     ) -> dict[str, Any]:
         cancel_ev = cancel_event or asyncio.Event()
@@ -652,11 +810,35 @@ class VoiceCallBridge:
                 return not no_speech
 
             snap_b64 = None
-            if attach_camera and self._latest_cam_b64 and (time.time() - self._latest_cam_at) <= 15.0:
+            now_ts = time.time()
+            screen_fresh = bool(self._latest_screen_b64 and (now_ts - self._latest_screen_at) <= 30.0)
+            if screen_fresh and (
+                attach_screen
+                or audio_wav is not None
+                or (self.copilot is not None and self.copilot.enabled)
+                or not attach_camera
+            ):
+                snap_b64 = self._latest_screen_b64
+            elif attach_camera and self._latest_cam_b64 and (now_ts - self._latest_cam_at) <= 15.0:
                 snap_b64 = self._latest_cam_b64
+
+            memory_note = ""
+            if self.memory_store is not None:
+                try:
+                    if self.memory_store.stats().get("total", 0) > 0:
+                        recall_query = user_text
+                        if not recall_query and ears_task is not None:
+                            try:
+                                recall_query = (await asyncio.wait_for(asyncio.shield(ears_task), timeout=0.35)) or ""
+                            except Exception:
+                                recall_query = ""
+                        memory_note = self.memory_store.format_turn_context(recall_query, entity=entity)
+                except Exception:
+                    memory_note = ""
 
             splitter = StreamingSentenceSplitter()
             full_reply_parts: list[str] = []
+            tool_summaries: list[str] = []
             seg_idx = 0
             said: SpeechSegmentPlan | None = None  # the segment before this one: the reply keeps its tone
             knee_tone = ""
@@ -681,8 +863,9 @@ class VoiceCallBridge:
                 said = plan
                 if not plan.text:
                     return
+                was_idle = seg_idx == 0 or (self.hub is not None and not getattr(self.hub, "speaking_hint", False))
                 payload = plan.to_speak_payload(entity, queue=(seg_idx > 0))
-                if seg_idx == 0 and self.hub is not None and hasattr(self.hub, "begin_speech_prefill"):
+                if was_idle and self.hub is not None and hasattr(self.hub, "begin_speech_prefill"):
                     self.hub.begin_speech_prefill()
                 try:
                     async with http.post(
@@ -690,10 +873,10 @@ class VoiceCallBridge:
                         json=payload,
                         timeout=aiohttp.ClientTimeout(total=30.0),
                     ) as sr:
-                        if sr.status == 200 and seg_idx == 0 and self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
+                        if sr.status == 200 and was_idle and self.hub is not None and hasattr(self.hub, "trim_idle_for_speech_onset"):
                             self.hub.trim_idle_for_speech_onset()
                 finally:
-                    if seg_idx == 0 and self.hub is not None and hasattr(self.hub, "end_speech_prefill"):
+                    if was_idle and self.hub is not None and hasattr(self.hub, "end_speech_prefill"):
                         self.hub.end_speech_prefill()
                 await self.broadcast(
                     {
@@ -709,14 +892,36 @@ class VoiceCallBridge:
             try:
                 # an agent of your own is told each turn who it speaks as: the same session may serve other avatars
                 identity = self.config.get("identity") if adapter is self.agent_ws else ""
-                async for ev in adapter.stream_turn(
-                    user_text,
-                    system_hint="\n\n".join(part for part in (identity, social_note) if part),
-                    history=self.history,
-                    snapshot_b64=snap_b64,
-                    cancel_event=cancel_ev,
-                    **({"audio_wav": audio_wav} if hears else {}),
-                ):
+                combined_hint = "\n\n".join(part for part in (identity, social_note, memory_note) if part)
+                use_copilot = bool(
+                    self.copilot is not None
+                    and self.copilot.enabled
+                    and self.copilot.supports_direct_orchestration(self.config)
+                )
+                if use_copilot:
+                    turn_iter = self.copilot.stream_turn(
+                        user_text,
+                        adapter_cfg=self.config,
+                        engine_url=self.engine_url,
+                        entity=entity,
+                        system_hint=combined_hint,
+                        history=self.history,
+                        snapshot_b64=snap_b64,
+                        audio_wav=audio_wav if hears else None,
+                        local_hears=self._local_hears,
+                        cancel_event=cancel_ev,
+                        record_memory=False,
+                    )
+                else:
+                    turn_iter = adapter.stream_turn(
+                        user_text,
+                        system_hint=combined_hint,
+                        history=self.history,
+                        snapshot_b64=snap_b64,
+                        cancel_event=cancel_ev,
+                        **({"audio_wav": audio_wav} if hears else {}),
+                    )
+                async for ev in turn_iter:
                     if cancel_ev.is_set() or no_speech:
                         break
                     if ev.kind == "text_delta" and ev.text:
@@ -765,6 +970,8 @@ class VoiceCallBridge:
                         await self.broadcast({"type": "call.error", "error": error})
                         return {"ok": False, "error": error}
                     elif ev.kind == "turn_end":
+                        if isinstance(ev.meta, dict) and isinstance(ev.meta.get("tool_summaries"), list):
+                            tool_summaries = [str(s) for s in ev.meta["tool_summaries"] if str(s).strip()]
                         break
 
                 if not cancel_ev.is_set():
@@ -792,6 +999,27 @@ class VoiceCallBridge:
                 self.history.append({"role": "assistant", "content": reply_text})
                 if len(self.history) > 24:
                     self.history = self.history[-24:]
+                if self.memory_store is not None and user_text and user_text != UNTRANSCRIBED:
+                    auto_rem = bool(
+                        self.copilot is not None
+                        and self.copilot.enabled
+                        and self.copilot.store.config.get("auto_remember", True)
+                    )
+                    if (
+                        auto_rem
+                        or "remember" in user_text.lower()
+                        or "keep in mind" in user_text.lower()
+                        or "don't forget" in user_text.lower()
+                    ):
+                        try:
+                            self.memory_store.observe_turn(
+                                user_text,
+                                reply_text,
+                                entity=entity,
+                                tool_summaries=tool_summaries if auto_rem and tool_summaries else None,
+                            )
+                        except Exception:
+                            pass
                 await self.broadcast(
                     {
                         "type": "assistant.turn_end",
@@ -867,19 +1095,26 @@ def mount_bridge_routes(
         res = await bridge.run_turn(
             text=str(body.get("text") or ""),
             attach_camera=bool(body.get("attach_camera", False)),
+            attach_screen=bool(body.get("attach_screen", False)),
         )
         return web.json_response(res, status=200 if res.get("ok") else 500)
 
     async def ws_call(req: web.Request) -> web.WebSocketResponse:
+        site, origin = req.headers.get("Sec-Fetch-Site"), req.headers.get("Origin")
+        is_cross_site = site == "cross-site" or (
+            site is None and origin is not None and urlsplit(origin).netloc != req.host
+        )
         ws = web.WebSocketResponse(heartbeat=20.0, max_msg_size=8 * 1024 * 1024)
         await ws.prepare(req)
         bridge.call_clients.add(ws)
+        if is_cross_site:
+            bridge.cross_site_call_clients.add(ws)
         await ws.send_json({"type": "bridge.hello", "config": bridge.public_config()})
         try:
             async for msg in ws:
                 if msg.type == aiohttp.WSMsgType.BINARY:
                     # Binary frames carry raw 16 kHz mono int16 PCM mic audio
-                    await bridge.ingest_mic_pcm16k(bytes(msg.data))
+                    await bridge.ingest_mic_pcm16k(bytes(msg.data), allow_approval=not is_cross_site)
                 elif msg.type == aiohttp.WSMsgType.TEXT:
                     try:
                         data = json.loads(msg.data)
@@ -887,13 +1122,26 @@ def mount_bridge_routes(
                         continue
                     mtype = str(data.get("type") or "")
                     if mtype == "user.text":
+                        typed = str(data.get("text") or "").strip()
+                        if not is_cross_site and bridge.copilot is not None and bridge.copilot.has_pending_approval():
+                            matched, _, _ = bridge.copilot.try_resolve_latest_by_voice(typed)
+                            if matched:
+                                await bridge.broadcast({"type": "user.transcript", "text": typed})
+                                continue
                         bridge._launch_turn(
-                            text=str(data.get("text") or ""),
+                            text=typed,
                             attach_camera=bool(data.get("attach_camera", False)),
+                            attach_screen=bool(data.get("attach_screen", False)),
                         )
                     elif mtype == "user.audio_wav" and data.get("wav_b64"):
                         wav_bytes = base64.b64decode(str(data["wav_b64"]))
-                        bridge._launch_turn(audio_wav=wav_bytes)
+                        if not is_cross_site and bridge.copilot is not None and bridge.copilot.has_pending_approval():
+                            snap_ids = bridge._snapshot_pending_approval_ids()
+                            asyncio.create_task(
+                                bridge._handle_voice_approval_utterance(wav_bytes, target_approval_ids=snap_ids)
+                            )
+                        else:
+                            bridge._launch_turn(audio_wav=wav_bytes)
                     elif mtype == "user.barge_in":
                         await bridge.barge_in(reason="client_barge_in")
                     elif mtype == "camera.frame" and data.get("jpeg_b64"):
@@ -901,12 +1149,44 @@ def mount_bridge_routes(
                             str(data["jpeg_b64"]),
                             motion_score=float(data.get("motion_score", 0.0) or 0.0),
                         )
+                    elif mtype == "screen.frame" and data.get("jpeg_b64"):
+                        await bridge.ingest_screen_frame(
+                            str(data["jpeg_b64"]),
+                            width=int(data.get("width", 0) or 0),
+                            height=int(data.get("height", 0) or 0),
+                            motion_score=float(data.get("motion_score", 0.0) or 0.0),
+                        )
+                    elif mtype == "screen.stop":
+                        bridge.clear_screen_frame()
+                    elif mtype == "copilot.approval_decision" and bridge.copilot is not None:
+                        if is_cross_site:
+                            await ws.send_json(
+                                {"type": "call.error", "error": "Only this box's own page may approve Co-Pilot actions."}
+                            )
+                            continue
+                        try:
+                            bridge.copilot.resolve_approval(
+                                str(data.get("approval_id") or ""),
+                                str(data.get("decision") or ""),
+                            )
+                        except ValueError:
+                            pass
+                    elif mtype == "copilot.stop" and bridge.copilot is not None:
+                        if is_cross_site:
+                            await ws.send_json(
+                                {"type": "call.error", "error": "Only this box's own page may stop Co-Pilot actions."}
+                            )
+                            continue
+                        await bridge.copilot.emergency_stop(
+                            reason=str(data.get("reason") or "ws_emergency_stop")
+                        )
                     elif mtype == "bridge.clear_history":
                         bridge.history.clear()
                         bridge.embodiment.reset()
                         await ws.send_json({"type": "bridge.history_cleared"})
         finally:
             bridge.call_clients.discard(ws)
+            bridge.cross_site_call_clients.discard(ws)
         return ws
 
     async def ws_agent(req: web.Request) -> web.WebSocketResponse:

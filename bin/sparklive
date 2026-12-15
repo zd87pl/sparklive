@@ -586,6 +586,181 @@ def cmd_attach(args: argparse.Namespace) -> int:
     return 0
 
 
+def _resolve_cli_state_dir(explicit: str = "") -> Path:
+    return Path(explicit or os.environ.get("SPARKLIVE_STATE_DIR") or (REPO_ROOT / "state")).expanduser().resolve()
+
+
+def _resolve_offline_workspace(state_dir: Path) -> Path:
+    try:
+        cfg_file = state_dir / "copilot.json"
+        if cfg_file.is_file():
+            raw = json.loads(cfg_file.read_text(encoding="utf-8")).get("workspace_dir")
+            if raw:
+                p = Path(str(raw)).expanduser().resolve()
+                if p.is_dir():
+                    return p
+    except Exception:
+        pass
+    return REPO_ROOT
+
+
+def _print_http_error(exc: urllib.error.HTTPError) -> int:
+    body = ""
+    try:
+        body = exc.read().decode("utf-8", errors="replace").strip()
+    except Exception:
+        pass
+    if body:
+        try:
+            print(json.dumps(json.loads(body), indent=2))
+            return 1
+        except Exception:
+            print(body, file=sys.stderr)
+            return 1
+    print(f"error: HTTP {exc.code}: {exc.reason}", file=sys.stderr)
+    return 1
+
+
+def cmd_memory(args: argparse.Namespace) -> int:
+    import urllib.parse
+
+    base = args.url.rstrip("/")
+    state_dir = _resolve_cli_state_dir(args.state_dir)
+
+    if not args.offline:
+        try:
+            if args.action in ("list", "search"):
+                qs = f"?q={urllib.parse.quote(args.query or '')}&limit={args.limit}"
+                print(json.dumps(_req(f"{base}/v1/memory{qs}", timeout=5.0), indent=2))
+                return 0
+            if args.action == "sources":
+                print(json.dumps(_req(f"{base}/v1/memory/sources", timeout=5.0), indent=2))
+                return 0
+            if args.action == "add":
+                if not args.text:
+                    print("error: --text is required for `sparklive memory add`", file=sys.stderr)
+                    return 1
+                res = _req(
+                    f"{base}/v1/memory",
+                    {"content": args.text, "title": args.title, "kind": args.kind, "pinned": args.pinned},
+                    timeout=5.0,
+                )
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if args.action == "import":
+                srcs = args.source or ["all"]
+                res = _req(f"{base}/v1/memory/import", {"sources": srcs}, timeout=10.0)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if args.action == "clear":
+                srcs = args.source[0] if args.source else ""
+                res = _req(f"{base}/v1/memory/clear", {"source": srcs}, timeout=5.0)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return _print_http_error(exc)
+        except (OSError, urllib.error.URLError):
+            pass  # Fall back to offline local SQLite store when gateway is not running
+
+    from bridge.memory import MemoryStore
+
+    store = MemoryStore(state_dir, workspace_dir=_resolve_offline_workspace(state_dir))
+    try:
+        if args.action in ("list", "search"):
+            items = store.search(args.query or "", limit=args.limit)
+            print(json.dumps({"ok": True, "memories": items, "stats": store.stats()}, indent=2))
+            return 0
+        if args.action == "sources":
+            print(json.dumps({"ok": True, "sources": store.discover_sources(), "stats": store.stats()}, indent=2))
+            return 0
+        if args.action == "add":
+            if not args.text:
+                print("error: --text is required for `sparklive memory add`", file=sys.stderr)
+                return 1
+            item = store.add(args.text, title=args.title, kind=args.kind, pinned=args.pinned)
+            item.pop("_updated_existing", None)
+            print(json.dumps({"ok": True, "memory": item, "stats": store.stats()}, indent=2))
+            return 0
+        if args.action == "import":
+            res = store.import_sources(args.source or ["all"])
+            print(json.dumps(res, indent=2))
+            return 0
+        if args.action == "clear":
+            removed = store.clear(source=args.source[0] if args.source else "")
+            print(json.dumps({"ok": True, "removed": removed, "stats": store.stats()}, indent=2))
+            return 0
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        store.close()
+    return 0
+
+
+def cmd_copilot(args: argparse.Namespace) -> int:
+    base = args.url.rstrip("/")
+    state_dir = _resolve_cli_state_dir(args.state_dir)
+
+    patch: dict = {}
+    if args.enable:
+        patch["enabled"] = True
+    elif args.disable:
+        patch["enabled"] = False
+    if args.mode:
+        patch["permission_mode"] = args.mode
+    if args.workspace:
+        patch["workspace_dir"] = str(Path(args.workspace).expanduser().resolve())
+    if args.mcp is not None:
+        patch["enabled_mcp_servers"] = [s for s in args.mcp if s]
+    if args.stage_diffs is not None:
+        patch["stage_project_diffs"] = bool(args.stage_diffs)
+
+    if not args.offline:
+        try:
+            if args.stop:
+                res = _req(f"{base}/v1/copilot/stop", {"reason": "cli_emergency_stop"}, timeout=8.0)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if args.audit:
+                res = _req(f"{base}/v1/copilot/audit?limit={args.audit_limit}", timeout=8.0)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            if patch:
+                res = _req(f"{base}/v1/copilot/config", patch, timeout=15.0)
+                print(json.dumps(res, indent=2))
+                return 0 if res.get("ok") else 1
+            print(json.dumps(_req(f"{base}/v1/copilot/status", timeout=8.0), indent=2))
+            return 0
+        except urllib.error.HTTPError as exc:
+            if exc.code != 404:
+                return _print_http_error(exc)
+        except (OSError, urllib.error.URLError):
+            if args.stop:
+                print("error: cannot reach live gateway to stop Co-Pilot", file=sys.stderr)
+                return 1
+            pass  # Fall back to offline local store
+
+    from bridge.copilot import CopilotRuntime
+    from bridge.memory import MemoryStore
+
+    mem = MemoryStore(state_dir, workspace_dir=_resolve_offline_workspace(state_dir))
+    rt = CopilotRuntime(state_dir=state_dir, memory=mem, default_workspace=REPO_ROOT)
+    try:
+        if args.audit:
+            print(json.dumps({"ok": True, "entries": rt.read_audit_log(limit=args.audit_limit)}, indent=2))
+            return 0
+        if patch:
+            rt.update_config(patch)
+        print(json.dumps(rt.status_snapshot(), indent=2))
+        return 0
+    except ValueError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    finally:
+        mem.close()
+
+
 def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -740,6 +915,36 @@ def build_parser() -> argparse.ArgumentParser:
     p_at.add_argument("--no-auto-config", action="store_true", help="Do not POST /v1/bridge/config {kind: agent-ws}")
     p_at.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed LAN certs")
     p_at.set_defaults(func=cmd_attach)
+
+    p_mem = sub.add_parser("memory", help="Inspect, search, add, or import local & external agent memories")
+    p_mem.add_argument("action", nargs="?", default="list", choices=["list", "search", "add", "sources", "import", "clear"])
+    p_mem.add_argument("--query", "-q", default="", help="Search query for list/search")
+    p_mem.add_argument("--text", default="", help="Memory text to store (`add`)")
+    p_mem.add_argument("--title", default="", help="Optional short title (`add`)")
+    p_mem.add_argument("--kind", default="fact", choices=["fact", "preference", "project", "decision"])
+    p_mem.add_argument("--pinned", action="store_true", help="Pin memory across every call (`add`)")
+    p_mem.add_argument("--source", action="append", help="External source(s) to import/clear (claude-code, antigravity, hermes, codex, cursor, workspace, all)")
+    p_mem.add_argument("--limit", type=int, default=20)
+    p_mem.add_argument("--url", default=os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790"))
+    p_mem.add_argument("--state-dir", default="")
+    p_mem.add_argument("--offline", action="store_true", help="Operate directly on local state_dir without querying gateway")
+    p_mem.set_defaults(func=cmd_memory)
+
+    p_cp = sub.add_parser("copilot", help="Inspect or configure SparkLive Co-Pilot (open-source Skydive mode)")
+    p_cp.add_argument("--enable", action="store_true", help="Enable Co-Pilot tool & memory orchestration")
+    p_cp.add_argument("--disable", action="store_true", help="Disable Co-Pilot orchestration")
+    p_cp.add_argument("--mode", choices=["supervised", "strict", "autonomous"], help="Set human-in-the-loop permission mode")
+    p_cp.add_argument("--workspace", default="", help="Set active developer workspace folder")
+    p_cp.add_argument("--mcp", nargs="*", default=None, help="Set enabled external MCP server IDs")
+    p_cp.add_argument("--stage-diffs", dest="stage_diffs", action="store_true", default=None, help="Auto-project code edit diffs onto the avatar stage overlay")
+    p_cp.add_argument("--no-stage-diffs", dest="stage_diffs", action="store_false", help="Disable automatic diff projection onto stage overlay")
+    p_cp.add_argument("--stop", action="store_true", help="Emergency stop active Co-Pilot tools, pending approvals, and speech")
+    p_cp.add_argument("--audit", action="store_true", help="Inspect the redacted Co-Pilot audit trail (copilot_audit.jsonl)")
+    p_cp.add_argument("--audit-limit", type=int, default=50, help="Max audit entries to show (default 50)")
+    p_cp.add_argument("--url", default=os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790"))
+    p_cp.add_argument("--state-dir", default="")
+    p_cp.add_argument("--offline", action="store_true", help="Operate directly on local state_dir without querying gateway")
+    p_cp.set_defaults(func=cmd_copilot)
     return ap
 
 

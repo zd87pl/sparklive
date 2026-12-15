@@ -127,7 +127,7 @@ def normalize_chat_messages(
             if isinstance(content, str):
                 text = content.strip()
             elif isinstance(content, list):
-                # Extract text parts while skipping raw base64 `image_url` frames sent by webcam bridge
+                # Extract text parts and convert attached `image_url` frames into compressed screen-text digests
                 pieces: list[str] = []
                 for block in content:
                     if isinstance(block, str) and block.strip():
@@ -136,6 +136,18 @@ def normalize_chat_messages(
                         btype = str(block.get("type") or "").lower()
                         if btype in ("text", "input_text") and block.get("text"):
                             pieces.append(str(block["text"]).strip())
+                        elif btype in ("image_url", "input_image", "image"):
+                            img_val = block.get("image_url")
+                            url = img_val.get("url", "") if isinstance(img_val, dict) else str(img_val or block.get("data") or "")
+                            if url.startswith("data:") or (url and not url.startswith(("http://", "https://"))):
+                                try:
+                                    from bridge.screen_vision import perceive_screen_b64_sync
+
+                                    digest = perceive_screen_b64_sync(url)
+                                    if digest:
+                                        pieces.append(digest)
+                                except Exception:
+                                    pass
                 text = "\n".join(p for p in pieces if p).strip()
             if not text:
                 continue

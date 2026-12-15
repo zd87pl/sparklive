@@ -61,7 +61,26 @@ A mind belongs to one avatar slug. The Voice-Call Bridge uses the mind of whiche
 - `POST /v1/studio/motions/generate-stream` — Film clips (`clips`, `custom_clips`, or a `tier` with `only_missing`). `directions` (`{clip_id: words}`) films a clip from your own sentence in place of the standard one; empty words, or the standard ones, film the standard clip. The listing gives each clip's `direction` and `default_direction`. Progress comes over SSE: `start`, then for each clip `clip_start`, a `clip_take` for every take (its number `take`, how many there may be `of`, and what the take before it never did, `missed`) and `clip_done` (`ok`, or `error` saying why no take was kept), then `done`.
 - `POST /v1/studio/motions/preview-live` — Play a clip by `id` on the avatar on stage, whatever its kind. With `wait: true` the answer says whether it started (`playing`), or that it waits for the avatar to stop speaking (`waiting: "speaking"`); a clip that never starts is `ok: false`.
 
+## Co-Pilot (Open-Source Skydive Mode, MCP Federation & Permission Gate)
+- `GET /v1/copilot/status` — Combined Co-Pilot configuration, Apple Silicon/GPU environment, active built-in & external MCP tools, discovered memory sources, pending approvals, and recent compressed action cards.
+- `GET | POST /v1/copilot/config` — Read or update Co-Pilot settings (`enabled`, `permission_mode`: `"supervised" | "strict" | "autonomous"`, `workspace_dir`, `enabled_mcp_servers`, `builtin_workspace`, `builtin_shell`, `builtin_desktop`, `builtin_memory`, `auto_remember`, `stage_project_diffs`, `always_allow_tools`, `clear_session_allows`).
+- `POST /v1/copilot/setup` — Complete Avatar-Led Assisted Setup in one atomic call (saves Co-Pilot mode, imports selected external agent memory sources, connects selected MCP servers, and optionally registers SparkLive's MCP server).
+- `POST /v1/copilot/stop` `{reason?}` — Instant Emergency Stop (also bound to `Esc × 2` within 400 ms and `#copilotHud` running-card **Stop** buttons, or `/ws/call` `copilot.stop`): aborts active shell/MCP tool executions, cancels pending approvals, halts live speech via barge-in, and records an audit event.
+- `GET /v1/copilot/audit?limit=<n>` — Read the tail of the owner-only secret- and path-redacted append-only audit trail (`$SPARKLIVE_STATE_DIR/copilot_audit.jsonl`, `0600`).
+- `POST /v1/copilot/stage` `{action_id? | headline?, summary?, detail?, duration_sec?, clear?}` — Render a 512×512 syntax-colored diff/output visual review card and project (or clear) it on the live avatar stage overlay (`/v1/live/overlay`).
+- `GET /v1/copilot/mcp/servers` & `POST /v1/copilot/mcp/refresh` — Discover external MCP servers from Claude Desktop, Google Antigravity (including installed Antigravity plugins), Claude Code, OpenAI Codex (`~/.codex/config.toml`), and Cursor (without exposing `env` secrets) and connect enabled servers.
+- `POST /v1/copilot/mcp/install` — Register SparkLive's stdio MCP server in Claude Desktop, Google Antigravity, and/or Claude Code.
+- `GET /v1/copilot/approvals` & `POST /v1/copilot/approvals/{approval_id}` `{decision: "allow_once" | "allow_session" | "allow_always" | "deny"}` — Inspect or resolve pending tool permission cards (also resolvable over `/ws/call` via `copilot.approval_decision` or by speaking `"Yes, go ahead"` / `"No, skip it"` aloud).
+
+## Local Memory Vault & External Agent Memory Sync
+Stored locally in `$SPARKLIVE_STATE_DIR/memory.db` (`0600` owner-only SQLite + FTS5 BM25) with automatic API-key/secret redaction and home-path/encoded-slug username scrubbing.
+- `GET /v1/memory?q=<query>&scope=<slug>&source=<src>&limit=<n>` — Search or list local memories and vault statistics.
+- `POST /v1/memory` `{content, title?, kind?, scope?, pinned?, tags?}` — Save a local memory or pinned preference.
+- `PUT | DELETE /v1/memory/{memory_id}` — Update (e.g. toggle `pinned`) or delete a memory.
+- `POST /v1/memory/clear` `{source?, scope?}` — Clear memories (optionally scoped to one imported source).
+- `GET /v1/memory/sources` & `POST /v1/memory/import` `{sources: ["claude-code", "antigravity", "hermes", "codex", "cursor", "workspace" | "all"]}` — Preview and idempotently import developer instructions and memories from external coding agents.
+
 ## Browser Note (LAN Mic & Camera)
 Browsers allow `getUserMedia` (mic/camera) on `http://localhost` or over **HTTPS**. Set `SPARKLIVE_HTTPS_PORT` (the example settings use `8443`) and the gateway also serves HTTPS there, with a self-signed certificate kept in the state folder's `tls/`, or your own `cert.pem` and `key.pem` put in that folder. `GET /health` reports the port as `https_port` (`0` when off). An SSH tunnel to `:8790`, `tailscale serve 8790` or your own TLS proxy work too; `clients/mac-reference` needs none of them.
 
-A page served from another site may place calls and read, but may not change minds, keys or avatars: the gateway answers `403` to a browser's cross-site `POST`, `PUT` or `DELETE` under `/v1/mind/` and `/v1/studio/`. Apps that are not browsers are not affected.
+A page served from another site may place calls and read avatar metadata, but may not change minds, keys or avatars (`403` on cross-site `POST`, `PUT` or `DELETE` under `/v1/mind/` and `/v1/studio/`), and may neither read nor change Co-Pilot settings, approvals, or local memory (`403` on all cross-site requests under `/v1/copilot/` and `/v1/memory`, and cross-site `/ws/call` sockets cannot receive `copilot.*` events or approve tool permissions). Apps that are not browsers are not affected.

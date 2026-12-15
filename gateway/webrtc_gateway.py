@@ -2303,8 +2303,11 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         # changes something.
         site, origin = req.headers.get("Sec-Fetch-Site"), req.headers.get("Origin")
         elsewhere = site == "cross-site" or (site is None and origin is not None and urlsplit(origin).netloc != req.host)
-        if elsewhere and req.method not in ("GET", "HEAD") and req.path.startswith(("/v1/mind/", "/v1/studio/")):
-            return web.json_response({"ok": False, "error": "Only this box's own page may change it."}, status=403)
+        if elsewhere:
+            if req.path.startswith(("/v1/copilot/", "/v1/memory")):
+                return web.json_response({"ok": False, "error": "Only this box's own page may access Co-Pilot or local memory."}, status=403)
+            if req.method not in ("GET", "HEAD") and req.path.startswith(("/v1/mind/", "/v1/studio/")):
+                return web.json_response({"ok": False, "error": "Only this box's own page may change it."}, status=403)
         if req.method == "OPTIONS":
             return web.Response(
                 status=204,
@@ -2527,6 +2530,23 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
 
         state_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (repo_root_path / "state"))
         mount_mind_routes(app, bridge=bridge, store=MindStore(state_dir))
+        from bridge.memory import MemoryStore, mount_memory_routes
+        from bridge.copilot import CopilotRuntime, mount_copilot_routes
+
+        mem_store = mount_memory_routes(
+            app,
+            store=MemoryStore(state_dir, workspace_dir=repo_root_path),
+            bridge=bridge,
+        )
+        copilot_rt = CopilotRuntime(
+            state_dir=state_dir,
+            memory=mem_store,
+            broadcast_fn=bridge.broadcast,
+            speak_prompt_fn=bridge.speak_approval_prompt,
+            screen_status_fn=bridge.screen_status,
+            default_workspace=repo_root_path,
+        )
+        mount_copilot_routes(app, copilot=copilot_rt, bridge=bridge, repo_root=repo_root_path)
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
     except Exception as exc:

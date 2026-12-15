@@ -247,7 +247,23 @@ class OpenAISSEAdapter(BotAdapter):
         payload = self._build_payload(messages)
         http = await self._http()
         try:
-            async with http.post(self._endpoint(), json=payload, headers=headers) as resp:
+            resp = await http.post(self._endpoint(), json=payload, headers=headers)
+            if resp.status in (400, 422) and snapshot_b64:
+                # Text-only OpenAI-compatible server (e.g. Ollama / vLLM text model) rejected `image_url`:
+                # fall back cleanly to compressed local screen-text OCR digest in the system prompt.
+                await resp.release()
+                try:
+                    from .screen_vision import perceive_screen_b64
+
+                    digest = await perceive_screen_b64(snapshot_b64)
+                except Exception:
+                    digest = ""
+                if digest and digest not in messages[0]["content"]:
+                    messages[0] = {"role": "system", "content": f"{messages[0]['content']}\n\n{digest}"}
+                messages[-1] = {"role": "user", "content": user_text or "Look at my screen and help me."}
+                payload = self._build_payload(messages)
+                resp = await http.post(self._endpoint(), json=payload, headers=headers)
+            async with resp:
                 if resp.status != 200:
                     err_body = (await resp.text())[:300]
                     yield BotEvent(kind="error", error=f"upstream HTTP {resp.status}: {err_body}")
@@ -499,7 +515,19 @@ class FishThinkerAdapter(OpenAISSEAdapter):
         cancel_event: asyncio.Event | None = None,
         audio_wav: bytes | None = None,
     ) -> AsyncIterator[BotEvent]:
-        sys_text = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
+        sys_parts = [self.system_prompt]
+        if system_hint:
+            sys_parts.append(system_hint)
+        if snapshot_b64:
+            try:
+                from .screen_vision import perceive_screen_b64
+
+                screen_digest = await perceive_screen_b64(snapshot_b64)
+                if screen_digest:
+                    sys_parts.append(screen_digest)
+            except Exception:
+                pass
+        sys_text = "\n\n".join(p for p in sys_parts if p)
         messages: list[dict[str, Any]] = [{"role": "system", "content": self._plain(sys_text)}]
         for turn in (history or [])[-12:]:
             if turn.get("role") in ("user", "assistant") and turn.get("content"):

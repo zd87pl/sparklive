@@ -23,6 +23,7 @@ SparkLive gives any AI a face and a voice you can call from a browser or the nat
   - **Enntity Runtime**: hands the turn to a connected Enntity Runtime entity, which brings its own identity, memory and body language. SparkLive gives it the face and voice. The runtime is not public yet.
   - **Your own agent**: choose Claude Code or Codex in the same list. The panel shows the one command to run where that agent is signed in, and turns green when it has attached and answered. Any other program can speak over the agent WebSocket (`/ws/agent`). See [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md).
 - **Avatar Studio (`studio/`, in the web page)**: Face, Voice, Mind, Meet. See [docs/AVATAR_STUDIO.md](docs/AVATAR_STUDIO.md).
+- **Co-Pilot Mode — Open-Source Skydive (`bridge/copilot.py`, `bridge/memory.py`, `bridge/mcp_client.py`, `bridge/screen_vision.py`)**: talk to your avatar while sharing your screen (`getDisplayMedia` + native macOS `Vision` OCR for local MLX & Thinker minds), recall private local FTS5 memory (plus 1-click sync from Claude Code, Google Antigravity, Hermes, Codex, Cursor, and `AGENTS.md`), and let local MLX or cloud minds run workspace tools and external MCP servers under human-in-the-loop voice/click permissions, instant `Esc × 2` Emergency Stop, and stage diff overlays (`http://localhost:8790/#copilot`). See [docs/SKYDIVE_ROADMAP.md](docs/SKYDIVE_ROADMAP.md).
 - **Clients**: the web page (`web/index.html`), a web SDK with a `<spark-live>` element (`sdk/web/`), a Python SDK (`sdk/python/`), and a macOS reference client in SwiftUI (`clients/mac-reference/`).
 
 ## Before you start
@@ -167,7 +168,7 @@ Instead of a per-avatar mind, the whole bridge can be pointed at one bot:
 ./bin/sparklive bridge --kind agent-ws
 ```
 
-Guides: [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md), [docs/AVATAR_STUDIO.md](docs/AVATAR_STUDIO.md), [docs/API.md](docs/API.md).
+Guides: [docs/CONNECTING_BOTS.md](docs/CONNECTING_BOTS.md), [docs/AVATAR_STUDIO.md](docs/AVATAR_STUDIO.md), [docs/SKYDIVE_ROADMAP.md](docs/SKYDIVE_ROADMAP.md), [docs/API.md](docs/API.md).
 
 ## Embed in a web page
 

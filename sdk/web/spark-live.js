@@ -16,16 +16,22 @@ export class SparkLiveClient extends EventTarget {
     this.entity = String(entity || "").trim();
     this.micEnabled = Boolean(mic);
     this.cameraEnabled = Boolean(camera);
+    this.screenEnabled = false;
     this.pc = null;
     this.dc = null;
     this.callWs = null;
     this.mediaStream = null;
     this.localMicStream = null;
     this.localCamStream = null;
+    this.localScreenStream = null;
     this._camTimer = null;
     this._camCanvas = null;
     this._camVideo = null;
     this._prevLuma = null;
+    this._screenTimer = null;
+    this._screenCanvas = null;
+    this._screenVideo = null;
+    this._prevScreenLuma = null;
     this.connected = false;
   }
 
@@ -215,7 +221,102 @@ export class SparkLiveClient extends EventTarget {
     this._emit("camera", { enabled: false });
   }
 
+  async startScreen({ intervalMs = 1200, maxWidth = 1024, quality = 0.76 } = {}) {
+    if (!navigator.mediaDevices?.getDisplayMedia) {
+      throw new Error("Screen sharing is not supported in this browser");
+    }
+    await this.stopScreen();
+    this.localScreenStream = await navigator.mediaDevices.getDisplayMedia({
+      video: { frameRate: { ideal: 2, max: 5 } },
+      audio: false,
+    });
+    const track = this.localScreenStream.getVideoTracks()[0];
+    if (track) {
+      track.addEventListener("ended", () => {
+        void this.stopScreen();
+      });
+    }
+    const vid = document.createElement("video");
+    vid.muted = true;
+    vid.playsInline = true;
+    vid.srcObject = this.localScreenStream;
+    await vid.play();
+    const canvas = document.createElement("canvas");
+    const ctx = canvas.getContext("2d", { willReadFrequently: true });
+    this._screenVideo = vid;
+    this._screenCanvas = canvas;
+    this.screenEnabled = true;
+
+    const pushScreen = () => {
+      if (!this.screenEnabled || !this.callWs || this.callWs.readyState !== WebSocket.OPEN) return;
+      const vw = vid.videoWidth || 1280;
+      const vh = vid.videoHeight || 720;
+      const scale = Math.min(1, maxWidth / Math.max(1, vw));
+      const w = Math.max(64, Math.round(vw * scale));
+      const h = Math.max(64, Math.round(vh * scale));
+      if (canvas.width !== w || canvas.height !== h) {
+        canvas.width = w;
+        canvas.height = h;
+        this._prevScreenLuma = null;
+      }
+      ctx.drawImage(vid, 0, 0, w, h);
+      const data = ctx.getImageData(0, 0, w, h).data;
+      let sumDiff = 0;
+      let count = 0;
+      const luma = new Uint8Array((w * h) >> 6);
+      let li = 0;
+      for (let i = 0; i < data.length && li < luma.length; i += 256) {
+        const y = (data[i] * 77 + data[i + 1] * 150 + data[i + 2] * 29) >> 8;
+        luma[li] = y;
+        if (this._prevScreenLuma) {
+          sumDiff += Math.abs(y - this._prevScreenLuma[li]);
+          count += 1;
+        }
+        li += 1;
+      }
+      const motion = count > 0 ? sumDiff / (count * 255) : 0.1;
+      this._prevScreenLuma = luma;
+      const jpeg = canvas.toDataURL("image/jpeg", quality);
+      this.callWs.send(
+        JSON.stringify({
+          type: "screen.frame",
+          jpeg_b64: jpeg,
+          width: w,
+          height: h,
+          motion_score: Number(motion.toFixed(4)),
+        }),
+      );
+    };
+
+    pushScreen();
+    this._screenTimer = setInterval(pushScreen, intervalMs);
+    this._emit("screen", { enabled: true });
+  }
+
+  async stopScreen() {
+    const wasEnabled = this.screenEnabled;
+    this.screenEnabled = false;
+    if (this._screenTimer) {
+      clearInterval(this._screenTimer);
+      this._screenTimer = null;
+    }
+    if (this.localScreenStream) {
+      this.localScreenStream.getTracks().forEach((t) => t.stop());
+      this.localScreenStream = null;
+    }
+    this._prevScreenLuma = null;
+    if (wasEnabled) {
+      if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+        try {
+          this.callWs.send(JSON.stringify({ type: "screen.stop" }));
+        } catch {}
+      }
+      this._emit("screen", { enabled: false });
+    }
+  }
+
   async disconnect() {
+    await this.stopScreen();
     await this.stopCamera();
     if (this.localMicStream) {
       this.localMicStream.getTracks().forEach((t) => t.stop());
@@ -237,18 +338,48 @@ export class SparkLiveClient extends EventTarget {
     this._emit("disconnected", {});
   }
 
-  sendText(text, { attachCamera = false } = {}) {
+  sendText(text, { attachCamera = false, attachScreen = this.screenEnabled } = {}) {
     const clean = String(text || "").trim();
     if (!clean) return;
     if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
-      this.callWs.send(JSON.stringify({ type: "user.text", text: clean, attach_camera: attachCamera }));
+      this.callWs.send(
+        JSON.stringify({
+          type: "user.text",
+          text: clean,
+          attach_camera: attachCamera,
+          attach_screen: attachScreen,
+        }),
+      );
     } else {
       void fetch(`${this.url}/v1/bridge/turn`, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ text: clean, attach_camera: attachCamera }),
+        body: JSON.stringify({
+          text: clean,
+          attach_camera: attachCamera,
+          attach_screen: attachScreen,
+        }),
       });
     }
+  }
+
+  async respondApproval(approvalId, decision) {
+    if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(
+        JSON.stringify({
+          type: "copilot.approval_decision",
+          approval_id: approvalId,
+          decision,
+        }),
+      );
+      return { ok: true, via: "ws" };
+    }
+    const r = await fetch(`${this.url}/v1/copilot/approvals/${encodeURIComponent(approvalId)}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ decision }),
+    });
+    return r.json();
   }
 
   async speak(text, { entity = this.entity, mood = "", voiceRegister = "" } = {}) {
@@ -288,6 +419,22 @@ export class SparkLiveClient extends EventTarget {
     return r.json();
   }
 
+  async emergencyStop(reason = "user_emergency_stop") {
+    try {
+      const r = await fetch(`${this.url}/v1/copilot/stop`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ reason }),
+      });
+      if (r.ok) return r.json();
+    } catch {}
+    if (this.callWs && this.callWs.readyState === WebSocket.OPEN) {
+      this.callWs.send(JSON.stringify({ type: "copilot.stop", reason }));
+      return { ok: true, stopped: true, via: "ws" };
+    }
+    return this.bargeIn();
+  }
+
   async switchEntity(entity, { mood = "warm" } = {}) {
     this.entity = String(entity || "").trim();
     const r = await fetch(`${this.url}/v1/live/switch`, {
@@ -308,10 +455,12 @@ export class SparkLiveClient extends EventTarget {
   }
 }
 
+const _BaseHTMLElement = typeof HTMLElement !== "undefined" ? HTMLElement : class {};
+
 /**
  * Drop-in `<spark-live url="http://spark:8790" entity="mybot" autoconnect></spark-live>` Web Component.
  */
-export class SparkLiveElement extends HTMLElement {
+export class SparkLiveElement extends _BaseHTMLElement {
   static get observedAttributes() {
     return ["url", "entity", "mic", "camera", "autoconnect"];
   }
@@ -375,6 +524,18 @@ export class SparkLiveElement extends HTMLElement {
     this.client?.sendText(text, opts);
   }
 
+  startScreen(opts) {
+    return this.client?.startScreen(opts);
+  }
+
+  stopScreen() {
+    return this.client?.stopScreen();
+  }
+
+  respondApproval(approvalId, decision) {
+    return this.client?.respondApproval(approvalId, decision);
+  }
+
   speak(text, opts) {
     return this.client?.speak(text, opts);
   }
@@ -385,6 +546,10 @@ export class SparkLiveElement extends HTMLElement {
 
   bargeIn() {
     return this.client?.bargeIn();
+  }
+
+  emergencyStop(reason) {
+    return this.client?.emergencyStop(reason);
   }
 }
 

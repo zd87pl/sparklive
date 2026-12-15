@@ -52,7 +52,7 @@ body.speaking .aura { animation: breathe 1.6s ease-in-out infinite; }
 
 body[data-scene=home] { --fs: .5; --fo: 0; --ao: 0; }
 body[data-scene=face] { --fs: .56; --fy: -27vh; }
-body[data-scene=voice], body[data-scene=mind] { --fx: -15vw; }
+body[data-scene=voice], body[data-scene=mind], body[data-scene=setup] { --fx: -15vw; }
 body[data-scene=build] { --fs: .7; --fy: -16vh; }
 body[data-scene=call].drawer { --fx: -13vw; }
 
@@ -147,8 +147,9 @@ h1 { margin: 0; font-size: clamp(19px, 2vw, 25px); font-weight: 400; color: var(
 #panel { position: fixed; right: 4vw; top: 52%; width: min(400px, 92vw); max-height: calc(100vh - 140px); overflow-y: auto;
   padding: 24px; transform: translate(30px, -50%); opacity: 0; visibility: hidden; z-index: 20;
   transition: opacity .4s ease, transform .7s var(--ease), visibility 0s .4s; scrollbar-width: thin; }
-body[data-scene=voice] #panel, body[data-scene=mind] #panel { opacity: 1; visibility: visible; transform: translate(0, -50%);
+body[data-scene=voice] #panel, body[data-scene=mind] #panel, body[data-scene=setup] #panel { opacity: 1; visibility: visible; transform: translate(0, -50%);
   transition: opacity .6s ease .2s, transform .8s var(--ease) .2s; }
+body[data-scene=setup] #panel { width: min(445px, 92vw); }
 h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em; }
 .voice { display: flex; align-items: center; gap: 14px; width: 100%; padding: 12px 14px; margin-bottom: 10px; border-radius: 14px;
   background: rgba(0,0,0,.3); border: 1.5px solid transparent; text-align: left; font-size: 16.5px; transition: border-color .2s, background .2s; }
@@ -231,7 +232,7 @@ h2 { margin: 0 0 18px; font-size: 23px; font-weight: 500; letter-spacing: -.01em
 #caption.you { font-size: clamp(16px, 1.7vw, 20px); color: var(--soft); }
 body.nocc #caption { display: none; }
 body.typing #caption { bottom: 28vh; }
-body[data-scene=voice] #caption { left: 35vw; max-width: 44vw; bottom: 14vh; }
+body[data-scene=voice] #caption, body[data-scene=setup] #caption { left: 35vw; max-width: 44vw; bottom: 14vh; }
 body[data-scene=call].drawer #caption { left: 37vw; max-width: 52vw; }
 #dock { position: absolute; left: 50%; bottom: 4.5vh; transform: translateX(-50%); display: flex; gap: 12px; padding: 10px;
   border-radius: 40px; background: rgba(28,32,44,.62); border: 1px solid var(--line); backdrop-filter: blur(24px); }
@@ -250,16 +251,73 @@ body.typing #say { opacity: 1; visibility: visible; }
 #pip { position: absolute; right: 32px; bottom: 30px; width: 124px; aspect-ratio: 1; border-radius: 16px; overflow: hidden;
   border: 1px solid var(--line-2); box-shadow: 0 16px 40px rgba(0,0,0,.5); transition: right .6s var(--ease); }
 #pip video { width: 100%; height: 100%; object-fit: cover; transform: scaleX(-1); }
+#pip.screen { width: 196px; aspect-ratio: 16/10; }
+#pip.screen video { transform: none; object-fit: contain; background: #05070d; }
 body.drawer #pip { right: calc(min(400px, 94vw) + 48px); }
-#dock, #say { transition: left .9s var(--ease), opacity .3s; }
-body.drawer #dock, body.drawer #say { left: 37vw; }
+#dock, #say, #approvalBox { transition: left .9s var(--ease), bottom .35s var(--ease), opacity .3s; }
+body.drawer #dock, body.drawer #say, body.drawer #approvalBox { left: 37vw; }
+body.typing #approvalBox { bottom: calc(4.5vh + 150px); }
+
+/* ---- copilot hud, approvals, assisted setup & memory ---- */
+.cpbar { display: flex; align-items: center; gap: 12px; padding: 10px 18px; border-radius: 999px; max-width: min(720px, 92vw);
+  background: rgba(24,29,44,.68); border: 1px solid var(--line-2); backdrop-filter: blur(22px); font-size: 14.5px; color: var(--soft); }
+.cpbar b { color: #fff; font-weight: 500; }
+.cpbar .cpgo { padding: 6px 14px; border-radius: 999px; background: linear-gradient(135deg, rgba(34,211,238,.25), rgba(139,112,246,.3));
+  border: 1px solid rgba(255,255,255,.25); color: #fff; font-size: 13.5px; font-weight: 500; white-space: nowrap; transition: transform .2s, background .2s; }
+.cpbar .cpgo:hover { transform: scale(1.03); background: linear-gradient(135deg, rgba(34,211,238,.38), rgba(139,112,246,.42)); }
+#copilotHud { position: fixed; left: 28px; top: 88px; width: min(360px, 88vw); display: flex; flex-direction: column; gap: 8px; z-index: 22; pointer-events: none; }
+.hudcard { pointer-events: auto; padding: 10px 13px; border-radius: 14px; background: rgba(14,18,29,.78); border: 1px solid var(--line-2);
+  backdrop-filter: blur(20px); box-shadow: 0 12px 32px rgba(0,0,0,.4); font-size: 13.5px; cursor: pointer; transition: border-color .2s; }
+.hudcard:hover { border-color: rgba(255,255,255,.36); }
+.hudtop { display: flex; align-items: center; gap: 8px; }
+.hudtop b { flex: 1; min-width: 0; font-weight: 500; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hudtag { padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.1); font: 11px var(--mono); color: var(--soft); text-transform: uppercase; }
+.hudbtn { padding: 2px 8px; border-radius: 6px; font: 500 11px var(--sans); border: 1px solid var(--line-2); background: rgba(255,255,255,.08); color: #fff; transition: background .18s, border-color .18s; }
+.hudbtn.stop { background: rgba(240,68,82,.22); border-color: rgba(240,68,82,.55); color: #fecdd3; }
+.hudbtn.stop:hover { background: rgba(240,68,82,.38); }
+.hudbtn.stage { background: rgba(34,211,238,.14); border-color: rgba(34,211,238,.38); color: #cffafe; }
+.hudbtn.stage:hover, .hudbtn.stage.on { background: rgba(34,211,238,.32); border-color: rgba(34,211,238,.75); color: #fff; }
+.hudsum { margin-top: 4px; color: var(--mute); font-size: 12.5px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.huddet { margin-top: 8px; padding-top: 8px; border-top: 1px solid var(--line); font: 12px/1.45 var(--mono); color: var(--soft);
+  white-space: pre-wrap; max-height: 120px; overflow-y: auto; word-break: break-word; }
+#approvalBox { position: absolute; left: 50%; bottom: calc(4.5vh + 82px); transform: translateX(-50%); width: min(480px, 90vw);
+  padding: 16px 18px; border-radius: 18px; background: rgba(15,19,32,.92); border: 1px solid rgba(34,211,238,.48);
+  backdrop-filter: blur(28px); box-shadow: 0 24px 60px rgba(0,0,0,.6); z-index: 28; }
+#approvalBox.hazard { border-color: rgba(251,191,36,.75); }
+.aprhead { display: flex; align-items: center; gap: 8px; margin-bottom: 7px; font-size: 12px; letter-spacing: .07em; text-transform: uppercase; color: var(--cyan); }
+#approvalBox.hazard .aprhead { color: var(--amber); }
+.aprtitle { font-size: 16px; font-weight: 500; color: #fff; margin-bottom: 4px; }
+.aprprev { font: 12.5px/1.4 var(--mono); color: var(--soft); background: rgba(0,0,0,.35); padding: 7px 10px; border-radius: 8px;
+  margin: 7px 0 11px; max-height: 76px; overflow-y: auto; word-break: break-all; }
+.aprbtns { display: flex; gap: 8px; flex-wrap: wrap; }
+.aprbtns button { flex: 1; min-width: 105px; height: 38px; border-radius: 10px; font-size: 14px; font-weight: 500; border: 1px solid var(--line-2); }
+.aprbtns .allow { background: #fff; color: #0b0f19; border-color: #fff; }
+.aprbtns .sess { background: rgba(34,211,238,.16); color: #d5f9ff; border-color: rgba(34,211,238,.4); }
+.aprbtns .deny { background: rgba(240,68,82,.16); color: #fecdd3; border-color: rgba(240,68,82,.4); }
+.aprhint { margin-top: 9px; font-size: 12.5px; color: var(--mute); }
+.db.cp-on { background: linear-gradient(135deg, rgba(34,211,238,.32), rgba(139,112,246,.38)); border: 1px solid rgba(34,211,238,.55); color: #fff; }
+.guidebox { padding: 12px 14px; margin-bottom: 14px; border-radius: 13px; background: rgba(34,211,238,.09); border: 1px solid rgba(34,211,238,.28); font-size: 14px; line-height: 1.45; color: var(--ink); }
+.stephead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); }
+.optcard { display: flex; align-items: flex-start; gap: 11px; width: 100%; padding: 11px 13px; margin-bottom: 8px; border-radius: 12px;
+  background: rgba(0,0,0,.26); border: 1.5px solid var(--line); text-align: left; font-size: 14.5px; transition: border-color .2s, background .2s; }
+.optcard.on { border-color: rgba(34,211,238,.8); background: rgba(34,211,238,.09); }
+.optcard b { display: block; color: #fff; font-weight: 500; font-size: 15px; }
+.optcard small { display: block; margin-top: 2px; color: var(--mute); font-size: 13px; line-height: 1.38; }
+.seg3 { display: grid; grid-template-columns: 1fr 1fr 1fr; gap: 3px; padding: 3px; margin: 7px 0 14px; border-radius: 11px; background: rgba(255,255,255,.1); }
+.seg3 button { height: 36px; border-radius: 8px; font-size: 13.5px; color: var(--soft); transition: background .25s, color .25s; }
+.seg3 button.on { background: #fff; color: #0b0f19; font-weight: 500; }
+.memrow { padding: 10px 12px; margin-bottom: 8px; border-radius: 11px; background: rgba(0,0,0,.26); border: 1px solid var(--line); font-size: 13.5px; }
+.memhead { display: flex; align-items: center; gap: 7px; margin-bottom: 4px; }
+.memhead b { flex: 1; min-width: 0; color: #fff; font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.membody { color: var(--soft); line-height: 1.42; word-break: break-word; }
 
 #drawer { position: fixed; top: 88px; right: 24px; bottom: 24px; width: min(400px, 94vw); display: flex; flex-direction: column;
   transform: translateX(calc(100% + 48px)); transition: transform .65s var(--ease); z-index: 25; }
 body.drawer #drawer { transform: none; }
-.tabs { display: flex; gap: 20px; padding: 20px 24px 0; border-bottom: 1px solid var(--line); }
-.tabs button { padding-bottom: 13px; font-size: 12.5px; letter-spacing: .09em; text-transform: uppercase; color: var(--mute);
-  border-bottom: 1.5px solid transparent; margin-bottom: -1px; }
+.tabs { display: flex; gap: 13px; padding: 20px 20px 0; border-bottom: 1px solid var(--line); overflow-x: auto; scrollbar-width: none; }
+.tabs::-webkit-scrollbar { display: none; }
+.tabs button { padding-bottom: 13px; font-size: 12px; letter-spacing: .07em; text-transform: uppercase; color: var(--mute);
+  border-bottom: 1.5px solid transparent; margin-bottom: -1px; white-space: nowrap; }
 .tabs button.on { color: #fff; border-color: #fff; }
 .tabs .x { margin-left: auto; width: 26px; height: 26px; }
 .pane { flex: 1; overflow-y: auto; padding: 22px 24px 24px; scrollbar-width: thin; }
@@ -308,21 +366,26 @@ body.dragging #veil { display: grid; }
 
 @media (max-width: 860px) {
   header { padding: 18px 18px; }
-  body[data-scene=voice], body[data-scene=mind] { --fx: 0vw; --fs: .6; --fy: -44vh; }
+  body[data-scene=voice], body[data-scene=mind], body[data-scene=setup] { --fx: 0vw; --fs: .6; --fy: -44vh; }
   body[data-scene=call].drawer { --fx: 0vw; }
-  body[data-scene=voice] #caption, body[data-scene=call].drawer #caption, body.drawer #dock, body.drawer #say { left: 50%; }
-  body[data-scene=voice] #caption, body[data-scene=call].drawer #caption { max-width: 88vw; }
-  body[data-scene=voice] #caption { bottom: 60vh; }
+  body[data-scene=voice] #caption, body[data-scene=setup] #caption, body[data-scene=call].drawer #caption, body.drawer #dock, body.drawer #say, body.drawer #approvalBox { left: 50%; }
+  body[data-scene=voice] #caption, body[data-scene=setup] #caption, body[data-scene=call].drawer #caption { max-width: 88vw; }
+  body[data-scene=voice] #caption, body[data-scene=setup] #caption { bottom: 60vh; }
   #panel { right: 4vw; left: 4vw; width: auto; top: auto; bottom: 3vh; max-height: 56vh; transform: translateY(30px); }
-  body[data-scene=voice] #panel, body[data-scene=mind] #panel { transform: none; }
+  body[data-scene=voice] #panel, body[data-scene=mind] #panel, body[data-scene=setup] #panel { transform: none; width: auto; }
   #drawer { top: auto; right: 2vw; left: 2vw; width: auto; height: 62vh; bottom: 2vh; transform: translateY(calc(100% + 40px)); }
   .card.lead { width: 230px; } .card { width: 160px; }
   :root { --fig: min(80vh, 150vw); }
   body[data-scene=call] { --fy: -13vh; }
-  #dock { gap: 8px; padding: 8px; } .db { width: 46px; height: 46px; } .db svg { width: 20px; height: 20px; }
+  #dock { gap: 8px; padding: 8px; max-width: 96vw; } .db { width: 46px; height: 46px; } .db svg { width: 20px; height: 20px; }
   #tag { display: none; } #pip { width: 86px; bottom: 16vh; }
   .next { right: 50%; transform: translateX(50%); bottom: 1.5vh; height: 44px; }
   #face { padding-bottom: 9vh; }
+}
+@media (max-width: 520px) {
+  #dock { gap: 5px; padding: 6px; }
+  .db { width: 38px; height: 38px; }
+  .db svg { width: 17px; height: 17px; }
 }
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { animation-duration: .01ms !important; transition-duration: .01ms !important; }
@@ -362,6 +425,7 @@ body.dragging #veil { display: grid; }
   <div class="homeglow"></div>
   <h1 id="homeTitle">Who are you calling?</h1>
   <div class="cards" id="cards"></div>
+  <div id="copilotBanner"></div>
   <div class="quiet" id="homeNote"></div>
 </section>
 
@@ -390,12 +454,16 @@ body.dragging #veil { display: grid; }
 </section>
 
 <section class="scene" id="call">
+  <div id="copilotHud"></div>
   <div id="tag"></div>
   <div id="pip" hidden><video id="selfCam" playsinline autoplay muted></video></div>
+  <div id="approvalBox" hidden role="region" aria-label="Co-Pilot permission request"></div>
   <input id="say" autocomplete="off" maxlength="2000" placeholder="Write to them" aria-label="Write a message" />
   <div id="dock">
     <button class="db" id="bMic" aria-label="Microphone" title="Microphone"></button>
     <button class="db" id="bCam" aria-label="Camera" title="Let them see you"></button>
+    <button class="db" id="bScreen" aria-label="Share screen" title="Share screen with Co-Pilot"></button>
+    <button class="db" id="bCopilot" aria-label="Co-Pilot controls" title="Co-Pilot tools &amp; permissions"></button>
     <button class="db on" id="bCc" aria-label="Captions" title="Captions"></button>
     <button class="db" id="bKey" aria-label="Write a message" title="Write a message"></button>
     <button class="db" id="bMore" aria-label="Expression, motion, mind" title="Expression, motion, mind"></button>
@@ -406,6 +474,8 @@ body.dragging #veil { display: grid; }
 
 <aside class="glass" id="drawer">
   <div class="tabs" id="tabs">
+    <button data-tab="copilot">Co-Pilot</button>
+    <button data-tab="memory">Memory</button>
     <button data-tab="express">Express</button>
     <button data-tab="motion">Motion</button>
     <button data-tab="mind">Mind</button>
@@ -453,6 +523,9 @@ const I = {
   redo: svg('<path d="M20 11a8 8 0 1 0-2.3 5.7M20 4v7h-7"/>'),
   x: svg('<path d="M6 6l12 12M18 6 6 18"/>'),
   bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
+  screen: svg('<rect x="2.5" y="4" width="19" height="13" rx="2.3"/><path d="M8.5 20h7M12 17v3"/>'),
+  shield: svg('<path d="M12 3 4.5 6.2v5.3c0 4.8 3.2 8.9 7.5 10 4.3-1.1 7.5-5.2 7.5-10V6.2L12 3Z"/><path d="m9 12 2 2 4-4"/>'),
+  pin: svg('<path d="m12 2.8 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.7 6.6 19.6l1-6.1-4.4-4.3 6.1-.9L12 2.8Z"/>', true),
 };
 // The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
 const ROOM_LOOK = " Deep charcoal studio backdrop, soft rim light.";
@@ -460,9 +533,10 @@ const STEPS = ["face", "voice", "mind", "call"];
 
 const S = {
   scene: "home", health: null, avatars: [], styles: {}, minds: {}, needs: {}, providers: [], moods: [], runtime: {}, agent: {},
-  draft: null, edit: "", slug: "", client: null, mic: false, cam: false, tab: "express",
+  draft: null, edit: "", slug: "", client: null, mic: false, cam: false, screen: false, tab: "express",
   audio: null, tested: {}, models: {}, motion: null, fps: 0, mood: "",
   forge: null, made: null, move: { name: "", prompt: "" }, playing: {},
+  copilot: null, memories: [], memQuery: "", approval: null, hudActions: [], hudOpen: {}, stagedId: "", setup: null, setupAudio: null,
 };
 
 const j = async (url, opts) => {
@@ -555,7 +629,7 @@ async function loadHealth() {
   return S.health;
 }
 async function loadAll() {
-  const [a, p] = await Promise.all([j("/v1/studio/avatars"), j("/v1/mind/providers")]);
+  const [a, p, cp] = await Promise.all([j("/v1/studio/avatars"), j("/v1/mind/providers"), j("/v1/copilot/status")]);
   await loadHealth(); // after the avatars: listing them is what tells a newly started engine who is here
   S.avatars = a.avatars || [];
   S.styles = a.voice_styles || {};
@@ -564,6 +638,7 @@ async function loadAll() {
   S.moods = p.moods || [];
   S.runtime = p.runtime || {};
   S.agent = p.agent || {};
+  if (cp && cp.ok) S.copilot = cp;
   await loadMinds();
 }
 async function loadMinds() {
@@ -606,6 +681,7 @@ function go(scene) {
   }
   if (scene !== "call") closeDrawer();
   if (scene !== "voice") stopVoice();
+  if (scene !== "setup") stopGuideVoice();
 }
 function setStill(url, forming = false) {
   const img = $("still");
@@ -666,6 +742,7 @@ function renderHome() {
       ${S.avatars.find((a) => a.slug === slug)?.removable ? `<button class="icon bin" data-bin="${esc(slug)}" aria-label="Delete ${esc(nameOf(slug))}" title="Delete">${I.bin}</button>` : ""}
     </div>`).join("") + (S.health ? `
     <div class="card"><button class="face" data-new="1"><span class="ph new">${I.plus}</span>New</button></div>` : "");
+  renderHomeCopilotBar(active || order[0] || "");
 }
 $("cards").addEventListener("click", (e) => {
   const b = e.target.closest("button");
@@ -1200,14 +1277,19 @@ function showMind() {
   });
   setTimeout(() => $("panel").querySelector(".f-name")?.focus(), 500);
 }
-function openEdit(slug) {
+function openEdit(slug, { returnToSetup = false } = {}) {
   S.draft = null; S.edit = slug;
   setStill(portraitOf(slug));
   go("mind");
   mindForm($("panel"), S.minds[slug] || { ...blankMind(), name: nameOf(slug) }, {
-    action: (name) => `Save and call ${name || nameOf(slug)}`,
+    action: (name) => returnToSetup ? `Save ${name || nameOf(slug)} & return to setup` : `Save and call ${name || nameOf(slug)}`,
     why: NEED[S.needs[slug]]?.why(nameOf(slug)),
-    onSubmit: async (mind) => { await saveMind(slug, mind); S.needs[slug] = ""; await startCall(slug); },
+    onSubmit: async (mind) => {
+      await saveMind(slug, mind);
+      S.needs[slug] = "";
+      if (returnToSetup) await openAssistedSetup(slug);
+      else await startCall(slug);
+    },
   });
 }
 $("panel").addEventListener("click", (e) => {
@@ -1333,6 +1415,20 @@ function wire(client) {
     else if (ev.type === "assistant.turn_end") { if (ev.text) setCaption(spoken(ev.text), { fade: 7000 }); said = ""; }
     else if (ev.type === "call.error") toast(ev.error);
     else if (ev.type === "bridge.agent_connected" || ev.type === "bridge.agent_disconnected") refreshRuntime();
+    else if (ev.type === "copilot.approval_needed" && ev.approval) { S.approval = ev.approval; renderApprovalBox(); }
+    else if (ev.type === "copilot.approval_resolved") { if (S.approval?.approval_id === ev.approval_id) { S.approval = null; renderApprovalBox(); } }
+    else if (ev.type === "copilot.action" && ev.action) pushHudAction(ev.action);
+    else if (ev.type === "copilot.stopped") {
+      S.approval = null; renderApprovalBox();
+      S.hudActions = S.hudActions.map((x) => x.status === "running" ? { ...x, status: "cancelled", summary: "Stopped" } : x);
+      renderHud();
+    }
+    else if (ev.type === "copilot.config" && ev.config) { if (S.copilot) S.copilot.config = ev.config; drawDock(); if (document.body.classList.contains("drawer") && S.tab === "copilot") renderDrawer(); }
+  });
+  client.addEventListener("screen", (e) => {
+    S.screen = Boolean(e.detail?.enabled);
+    syncPipStream();
+    drawDock();
   });
 }
 async function refreshRuntime() {
@@ -1350,7 +1446,18 @@ function drawDock() {
   $("bMic").innerHTML = S.mic ? I.mic : I.micOff;
   $("bMic").classList.toggle("on", !S.mic);
   $("bCam").classList.toggle("on", S.cam);
-  $("pip").hidden = !S.cam;
+  $("bScreen").classList.toggle("on", S.screen);
+  const cpOn = Boolean(S.copilot?.config?.enabled);
+  $("bCopilot").classList.toggle("cp-on", cpOn);
+  $("bCopilot").title = cpOn ? `Co-Pilot on (${S.copilot?.config?.permission_mode || "supervised"})` : "Co-Pilot off — click to configure";
+  $("pip").hidden = !(S.cam || S.screen);
+  $("pip").classList.toggle("screen", S.screen);
+}
+function syncPipStream() {
+  const c = S.client;
+  if (S.screen && c?.localScreenStream) $("selfCam").srcObject = c.localScreenStream;
+  else if (S.cam && c?.localCamStream) $("selfCam").srcObject = c.localCamStream;
+  else $("selfCam").srcObject = null;
 }
 function countFrames(video) {
   let n = 0, t0 = performance.now();
@@ -1369,7 +1476,12 @@ async function startCall(slug) {
   $("clip").classList.remove("on");
   $("clip").removeAttribute("src");
   setStill(portraitOf(slug));
+  S.screen = false;
+  S.approval = null;
+  S.hudActions = [];
   go("call");
+  renderApprovalBox();
+  renderHud();
   drawTag();
   setLive("busy", "Connecting");
   setCaption("");
@@ -1406,6 +1518,11 @@ async function startCall(slug) {
 async function endCall() {
   const client = S.client;
   S.client = null;
+  S.screen = false;
+  S.approval = null;
+  S.hudActions = [];
+  renderApprovalBox();
+  renderHud();
   closeSay();
   setCaption("");
   document.body.classList.remove("speaking");
@@ -1450,9 +1567,24 @@ $("bCam").addEventListener("click", async () => {
       await c.startCamera({ intervalMs: 1500, width: 320, height: 240 });
     }
     S.cam = Boolean(c.localCamStream);
-    $("selfCam").srcObject = c.localCamStream || null;
+    syncPipStream();
   } catch (err) { S.cam = false; toast(`Camera unavailable: ${err.message}`); }
   drawDock();
+});
+$("bScreen").addEventListener("click", async () => {
+  const c = S.client;
+  if (!c) return;
+  try {
+    if (S.screen) await c.stopScreen();
+    else await c.startScreen({ intervalMs: 1200, maxWidth: 1024, quality: 0.76 });
+    S.screen = Boolean(c.screenEnabled);
+    syncPipStream();
+  } catch (err) { S.screen = false; if (err?.name !== "NotAllowedError") toast(`Screen share unavailable: ${err.message}`); }
+  drawDock();
+});
+$("bCopilot").addEventListener("click", () => {
+  if (document.body.classList.contains("drawer") && S.tab === "copilot") closeDrawer();
+  else openDrawer("copilot");
 });
 $("bCc").addEventListener("click", () => $("bCc").classList.toggle("on", !document.body.classList.toggle("nocc")));
 $("bKey").addEventListener("click", () => (document.body.classList.contains("typing") ? closeSay() : openSay()));
@@ -1463,9 +1595,592 @@ $("say").addEventListener("keydown", (e) => {
   if (!text || !S.client) return;
   $("say").value = "";
   $("live").muted = false;
-  S.client.bargeIn().catch(() => {});
-  S.client.sendText(text, { attachCamera: S.cam });
+  if (!S.approval) S.client.bargeIn().catch(() => {});
+  S.client.sendText(text, { attachCamera: S.cam, attachScreen: S.screen });
   setCaption(text, { you: true });
+});
+
+/* ---------- copilot, skydive setup & local memory ---------- */
+const MODE_LABELS = { supervised: "Ask first", strict: "Ask all", autonomous: "Autonomous" };
+function renderHomeCopilotBar(leadSlug) {
+  const box = $("copilotBanner");
+  if (!box) return;
+  if (!S.health) { box.innerHTML = ""; return; }
+  const cfg = S.copilot?.config || {};
+  const leadName = leadSlug ? nameOf(leadSlug) : "your avatar";
+  if (!cfg.setup_completed) {
+    box.innerHTML = `<div class="cpbar"><i class="dot busy"></i>
+      <span><b>Co-Pilot Mode</b> · Let ${esc(leadName)} guide setup for local memory, MCP tools &amp; voice control.</span>
+      <button class="cpgo" id="homeSetupBtn">Assisted setup</button></div>`;
+  } else {
+    const tools = S.copilot?.tool_count || 0, mems = S.copilot?.memory?.total || 0;
+    const dot = cfg.enabled ? "ok" : "";
+    const stateTxt = cfg.enabled ? `On · ${MODE_LABELS[cfg.permission_mode] || "Ask first"}` : "Off";
+    box.innerHTML = `<div class="cpbar"><i class="dot ${dot}"></i>
+      <span><b>Co-Pilot</b> ${esc(stateTxt)} · ${tools} tools · ${mems} memories</span>
+      <button class="cpgo" id="homeSetupBtn">Configure</button></div>`;
+  }
+  $("homeSetupBtn")?.addEventListener("click", () => openAssistedSetup(leadSlug));
+}
+
+function pushHudAction(action) {
+  const idx = S.hudActions.findIndex((x) => x.id === action.id);
+  if (idx >= 0) S.hudActions[idx] = action;
+  else S.hudActions.unshift(action);
+  S.hudActions = S.hudActions.slice(0, 4);
+  renderHud();
+}
+function renderHud() {
+  const box = $("copilotHud");
+  if (!box) return;
+  if (S.scene !== "call" || !S.hudActions.length) { box.innerHTML = ""; return; }
+  box.innerHTML = S.hudActions.map((a) => {
+    const dot = a.status === "running" ? "busy" : a.status === "ok" ? "ok" : (a.status === "denied" || a.status === "cancelled") ? "warn" : "bad";
+    const open = Boolean(S.hudOpen[a.id]);
+    const canStage = a.status !== "running" && Boolean(a.detail || a.summary);
+    const staged = S.stagedId === a.id;
+    return `<div class="hudcard" data-hud="${esc(a.id)}">
+      <div class="hudtop"><i class="dot ${dot}"></i><b>${esc(a.headline)}</b>
+        ${a.status === "running" ? `<button class="hudbtn stop" data-hud-stop="${esc(a.id)}" title="Emergency Stop (Esc × 2)">Stop</button>` : ""}
+        ${canStage ? `<button class="hudbtn stage ${staged ? "on" : ""}" data-hud-stage="${esc(a.id)}" title="${staged ? "Clear stage overlay" : "Project visual card onto avatar stage"}">${staged ? "Unstage" : "Stage"}</button>` : ""}
+        <span class="hudtag">${esc(a.source)}</span></div>
+      <div class="hudsum">${esc(a.summary || "")}</div>
+      ${open && a.detail ? `<div class="huddet">${esc(a.detail)}</div>` : ""}
+    </div>`;
+  }).join("");
+}
+
+async function triggerEmergencyStop(reason = "user_emergency_stop") {
+  S.approval = null;
+  renderApprovalBox();
+  S.hudActions = S.hudActions.map((x) => x.status === "running" ? { ...x, status: "cancelled", summary: "Stopped" } : x);
+  renderHud();
+  if (S.client) await S.client.emergencyStop(reason).catch(() => {});
+  else await send("/v1/copilot/stop", { reason }).catch(() => {});
+  toast("Co-Pilot stopped — halted active tools, approvals & speech.");
+}
+
+function scrubStageText(val) {
+  return String(val || "")
+    .replace(/\b(?:sk-ant-[A-Za-z0-9_-]{12,}|sk-(?:proj-|live-|test-)?[A-Za-z0-9_-]{16,}|xai-[A-Za-z0-9_-]{16,}|AIza[0-9A-Za-z_-]{28,}|(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{24,}|hf_[A-Za-z0-9]{20,})\b/g, "[REDACTED]")
+    .replace(/(?:\/System\/Volumes\/Data)?\/(?:Users|home)\/[^/\s"'`,;)\]>:]+/g, "~")
+    .replace(/-(?:Users|home)-[A-Za-z0-9._]+(?=-|\/|[\s"'`,;)\]>:.!?]|$)/g, "~");
+}
+
+function renderStageCardDataUrl(a) {
+  const cv = document.createElement("canvas");
+  cv.width = 512; cv.height = 512;
+  const ctx = cv.getContext("2d");
+  if (!ctx) return "";
+  ctx.fillStyle = "#0b0f19";
+  ctx.fillRect(0, 0, 512, 512);
+  const rrect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
+    else ctx.rect(x, y, w, h);
+  };
+  rrect(18, 18, 476, 476, 18);
+  ctx.fillStyle = "#121725"; ctx.fill();
+  ctx.lineWidth = 2; ctx.strokeStyle = "#364460"; ctx.stroke();
+
+  const accent = a.status === "ok" ? "#34d399" : (a.status === "denied" || a.status === "cancelled") ? "#fbbf24" : "#f43f5e";
+  ctx.beginPath(); ctx.arc(38, 42, 5, 0, Math.PI * 2); ctx.fillStyle = accent; ctx.fill();
+
+  const srcTxt = scrubStageText(a.source || "copilot").toUpperCase().slice(0, 12);
+  ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const tagW = Math.max(48, ctx.measureText(srcTxt).width + 16);
+  rrect(480 - tagW, 28, tagW, 22, 6);
+  ctx.fillStyle = "#20293e"; ctx.fill();
+  ctx.fillStyle = "#becde6"; ctx.fillText(srcTxt, 488 - tagW, 43);
+
+  ctx.font = "600 15.5px -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillStyle = "#f8fafc";
+  ctx.fillText(scrubStageText(a.headline || a.tool_name || "Co-Pilot").slice(0, 42), 52, 47);
+
+  if (a.summary) {
+    ctx.font = "400 12.5px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText(scrubStageText(a.summary).slice(0, 64), 52, 67);
+  }
+  ctx.strokeStyle = "#2a354e"; ctx.lineWidth = 1;
+  ctx.beginPath(); ctx.moveTo(30, 82); ctx.lineTo(482, 82); ctx.stroke();
+
+  ctx.font = "400 12px ui-monospace, SFMono-Regular, Menlo, monospace";
+  const rawLines = scrubStageText(a.detail || a.summary || "(no output)").replace(/\t/g, "  ").split("\n");
+  const lines = [];
+  for (const rl of rawLines) {
+    let cur = rl;
+    if (!cur) { lines.push(""); continue; }
+    while (cur.length > 52 && lines.length < 20) { lines.push(cur.slice(0, 52)); cur = "  " + cur.slice(52); }
+    if (lines.length < 20) lines.push(cur);
+  }
+  let y = 100;
+  for (const ln of lines) {
+    if (y > 474) break;
+    let bg = "", fg = "#e2e8f0";
+    if (ln.startsWith("+") && !ln.startsWith("+++")) { bg = "#113a2a"; fg = "#86efac"; }
+    else if (ln.startsWith("-") && !ln.startsWith("---")) { bg = "#421824"; fg = "#fda4af"; }
+    else if (ln.startsWith("@@")) fg = "#67e8f9";
+    else if (ln.startsWith("---") || ln.startsWith("+++")) fg = "#94a3b8";
+    if (bg) { rrect(28, y - 13, 456, 18, 4); ctx.fillStyle = bg; ctx.fill(); }
+    ctx.fillStyle = fg; ctx.fillText(ln, 34, y);
+    y += 19;
+  }
+  return cv.toDataURL("image/png");
+}
+
+let stageClearTimer = 0;
+async function toggleStageAction(id) {
+  const act = S.hudActions.find((x) => x.id === id) || (S.copilot?.recent_actions || []).find((x) => x.id === id);
+  if (!act) return;
+  if (stageClearTimer) { clearTimeout(stageClearTimer); stageClearTimer = 0; }
+  if (S.stagedId === id) {
+    S.stagedId = "";
+    renderHud();
+    await send("/v1/live/overlay/clear", { fade_ms: 280 });
+    return;
+  }
+  const dataUrl = renderStageCardDataUrl(act);
+  const caption = scrubStageText(`${act.headline || "Co-Pilot"}${act.summary ? ` · ${act.summary}` : ""}`).slice(0, 160);
+  const r = dataUrl
+    ? await send("/v1/live/overlay", { image_b64: dataUrl, caption, duration_sec: 14, fade_ms: 300, fit: "contain" })
+    : await send("/v1/copilot/stage", { action_id: id, duration_sec: 14, fade_ms: 300 });
+  if (!r.ok) return toast(r.error || "Could not project card onto stage");
+  S.stagedId = id;
+  renderHud();
+  stageClearTimer = setTimeout(() => { if (S.stagedId === id) { S.stagedId = ""; renderHud(); } }, 14200);
+}
+
+$("copilotHud").addEventListener("click", (e) => {
+  const stopBtn = e.target.closest("[data-hud-stop]");
+  if (stopBtn) { e.stopPropagation(); void triggerEmergencyStop("hud_stop"); return; }
+  const stageBtn = e.target.closest("[data-hud-stage]");
+  if (stageBtn) { e.stopPropagation(); void toggleStageAction(stageBtn.dataset.hudStage); return; }
+  const card = e.target.closest("[data-hud]");
+  if (!card) return;
+  const id = card.dataset.hud;
+  S.hudOpen[id] = !S.hudOpen[id];
+  renderHud();
+});
+
+function renderApprovalBox() {
+  const box = $("approvalBox"), apr = S.approval;
+  if (!box) return;
+  if (!apr || S.scene !== "call") { box.hidden = true; box.innerHTML = ""; box.classList.remove("hazard"); return; }
+  box.hidden = false;
+  box.classList.toggle("hazard", Boolean(apr.high_hazard));
+  box.innerHTML = `
+    <div class="aprhead"><i class="dot ${apr.high_hazard ? "warn" : "busy"}"></i>
+      <span>${apr.high_hazard ? "High-impact action · confirm once" : `Permission needed · ${esc(apr.source)}`}</span></div>
+    <div class="aprtitle">${esc(apr.headline)}</div>
+    ${apr.preview ? `<div class="aprprev">${esc(apr.preview)}</div>` : ""}
+    <div class="aprbtns">
+      <button class="allow" data-apr="allow_once">Allow once</button>
+      ${apr.allow_session_permitted ? `<button class="sess" data-apr="allow_session">Allow for session</button>` : ""}
+      <button class="deny" data-apr="deny">Deny</button>
+    </div>
+    <div class="aprhint">Or say “Yes, go ahead” or “No, skip it” aloud · Press <code>Esc × 2</code> anytime to stop all.</div>`;
+}
+$("approvalBox").addEventListener("click", async (e) => {
+  const b = e.target.closest("[data-apr]");
+  if (!b || !S.approval) return;
+  const id = S.approval.approval_id, decision = b.dataset.apr;
+  S.approval = null;
+  renderApprovalBox();
+  if (S.client) await S.client.respondApproval(id, decision);
+  else await send(`/v1/copilot/approvals/${encodeURIComponent(id)}`, { decision });
+});
+
+async function refreshCopilot() {
+  const cp = await j("/v1/copilot/status");
+  if (cp && cp.ok) S.copilot = cp;
+  return S.copilot;
+}
+async function loadMemories(query = S.memQuery) {
+  S.memQuery = query;
+  const r = await j(`/v1/memory?q=${encodeURIComponent(query)}&limit=30`);
+  if (r && r.ok) {
+    S.memories = r.memories || [];
+    if (S.copilot) S.copilot.memory = r.stats || S.copilot.memory;
+  }
+}
+
+function stopGuideVoice() {
+  if (!S.setupAudio) return;
+  try { S.setupAudio.el.pause(); } catch {}
+  if (S.setupAudio.url) URL.revokeObjectURL(S.setupAudio.url);
+  S.setupAudio = null;
+  if (S.scene !== "call") document.body.classList.remove("speaking");
+}
+
+let guideSeq = 0;
+async function speakGuideLine(slug, line) {
+  stopGuideVoice();
+  setCaption(line);
+  if (!S.setup?.voiceGuide || !S.health?.capabilities?.tts) return;
+  const seq = ++guideSeq;
+  try {
+    const r = await fetch(`${ORIGIN}/v1/audio/speech`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ input: line, voice: slug || S.health?.entity || "mira", response_format: "wav" }),
+    });
+    if (!r.ok || seq !== guideSeq || S.scene !== "setup" || !S.setup?.voiceGuide) return;
+    const blob = await r.blob();
+    if (!blob.size || seq !== guideSeq || S.scene !== "setup" || !S.setup?.voiceGuide) return;
+    const url = URL.createObjectURL(blob);
+    const el = new Audio(url);
+    S.setupAudio = { el, url };
+    document.body.classList.add("speaking");
+    const done = () => { if (S.setupAudio?.el === el) stopGuideVoice(); };
+    el.addEventListener("ended", done);
+    el.addEventListener("error", done);
+    await el.play().catch(done);
+  } catch {
+    // autoplay blocked or TTS busy — caption still guides the step
+  }
+}
+
+async function openAssistedSetup(preferSlug = "") {
+  if (S.client) {
+    const old = S.client;
+    S.client = null;
+    S.screen = false;
+    S.cam = false;
+    $("live").classList.remove("on");
+    await old.disconnect().catch(() => {});
+    $("live").srcObject = null;
+  }
+  await refreshCopilot();
+  const ents = entities();
+  const slug = preferSlug && ents.includes(preferSlug) ? preferSlug : (S.health?.entity || ents[0] || "");
+  const cp = S.copilot || {}, cfg = cp.config || {};
+  const availSources = (cp.memory_sources || []).filter((s) => s.available).map((s) => s.id);
+  S.setup = {
+    step: 0,
+    slug,
+    voiceGuide: true,
+    permission_mode: cfg.permission_mode || "supervised",
+    workspace_dir: cfg.workspace_dir || cfg.workspace_display || "",
+    import_sources: new Set(availSources),
+    auto_remember: cfg.auto_remember !== false,
+    enabled_mcp: new Set(cfg.enabled_mcp_servers || []),
+    builtin_workspace: cfg.builtin_workspace !== false,
+    builtin_shell: cfg.builtin_shell !== false,
+    builtin_desktop: cfg.builtin_desktop !== false,
+    register_mcp: true,
+    busy: false,
+  };
+  S.draft = null; S.edit = "";
+  setStill(slug ? portraitOf(slug) : "");
+  go("setup");
+  renderSetupPanel(true);
+}
+
+function renderSetupPanel(sayIt = false) {
+  if (S.scene !== "setup" || !S.setup) return;
+  const st = S.setup, cp = S.copilot || {}, env = cp.environment || {};
+  const avatarName = st.slug ? nameOf(st.slug) : "your Co-Pilot";
+  const stepLines = [
+    `Hi, I'm ${avatarName}. First, let's confirm my brain and your local hardware.`,
+    "Next, pick which agent memories I should bring into your private on-device vault.",
+    "Now choose which workspace tools and Claude Desktop or Antigravity MCP servers I can reach.",
+    "Finally, choose how much autonomy I have—you can approve by voice or interrupt me anytime.",
+  ];
+  if (sayIt) void speakGuideLine(st.slug, stepLines[st.step]);
+
+  const hwBadge = env.apple_silicon
+    ? `Apple Silicon Metal MLX${env.chip ? ` (${env.chip})` : ""}`
+    : (S.health?.device || "Local SparkLive Engine");
+  const curMind = S.minds[st.slug]?.brain;
+  const brainSummary = curMind
+    ? (curMind.mode === "runtime" ? "Enntity Runtime" : [provider(curMind.provider).label, curMind.model].filter(Boolean).join(" · "))
+    : (S.health?.capabilities?.llm ? "Local on-device LLM" : "Needs provider or key");
+
+  let body = "";
+  if (st.step === 0) {
+    body = `
+      <label class="field">Leading avatar<select id="stSlug">${entities().map((s) => `<option value="${esc(s)}" ${s === st.slug ? "selected" : ""}>${esc(nameOf(s))}</option>`).join("")}</select></label>
+      <div class="optcard on"><div><b>${esc(hwBadge)}</b><small>Active brain: ${esc(brainSummary)}${S.needs[st.slug] ? ` · (${NEED[S.needs[st.slug]]?.label || S.needs[st.slug]})` : " · Ready"}</small></div></div>
+      ${st.slug ? `<button class="ghost" id="stEditMind">Change ${esc(avatarName)}'s brain or provider</button>` : ""}`;
+  } else if (st.step === 1) {
+    const sources = cp.memory_sources || [];
+    body = `
+      <p class="note">Stored locally in <code>state/memory.db</code> (<code>0600</code>, API keys auto-redacted).</p>
+      ${sources.map((src) => {
+        const on = st.import_sources.has(src.id);
+        return `<button class="optcard ${on ? "on" : ""}" data-msrc="${esc(src.id)}" ${src.available ? "" : "disabled"}>
+          <div><b>${esc(src.label)}</b>
+          <small>${src.available ? `${src.card_count} compressed notes found${src.imported_count ? ` · ${src.imported_count} already in vault` : ""}` : "Not detected on this machine"}</small></div></button>`;
+      }).join("")}
+      <button class="optcard ${st.auto_remember ? "on" : ""}" id="stAutoMem">
+        <div><b>Auto-remember preferences &amp; outcomes</b><small>Saves explicit “remember that…” notes and completed Co-Pilot tasks.</small></div></button>`;
+  } else if (st.step === 2) {
+    const servers = cp.mcp_servers || [];
+    body = `
+      <label class="field">Active project workspace<input id="stWorkspace" value="${esc(st.workspace_dir)}" placeholder="~/git/my-project" /></label>
+      <button class="optcard ${st.builtin_workspace ? "on" : ""}" data-bgrp="builtin_workspace">
+        <div><b>Workspace files &amp; search</b><small>Confined to ${esc(st.workspace_dir || cp.config?.workspace_display || "<workspace>")} with secret-file blocks.</small></div></button>
+      <button class="optcard ${st.builtin_shell ? "on" : ""}" data-bgrp="builtin_shell">
+        <div><b>Terminal test &amp; git runner</b><small>Runs builds &amp; tests with instant barge-in cancellation.</small></div></button>
+      <button class="optcard ${st.builtin_desktop ? "on" : ""}" data-bgrp="builtin_desktop">
+        <div><b>Live screen &amp; desktop awareness</b><small>Pairs with the Call Dock screen-share stream.</small></div></button>
+      ${servers.length ? `<p class="cap" style="margin-top:14px">Discovered External MCP Servers</p>${servers.map((srv) => `
+        <button class="optcard ${st.enabled_mcp.has(srv.id) ? "on" : ""}" data-mcp="${esc(srv.id)}">
+          <div><b>${esc(srv.name)} <span class="hudtag">${esc(srv.source)}</span></b>
+          <small>${esc(srv.command_label)}${srv.tool_count ? ` · ${srv.tool_count} tools` : ""}</small></div></button>`).join("")}`
+        : `<p class="note">No external MCP servers detected in Claude Desktop, Antigravity, Claude Code, Codex, or Cursor yet.</p>`}
+      <button class="optcard ${st.register_mcp ? "on" : ""}" id="stRegMcp">
+        <div><b>Register SparkLive inside Claude Desktop &amp; Antigravity</b><small>Lets external desktop agents speak &amp; converse through ${esc(avatarName)} too.</small></div></button>`;
+  } else {
+    const modes = [
+      ["supervised", "Ask Before Acting (Recommended)", "Reads files & memory freely; asks permission (by voice or click) before edits, commands, or external mutations."],
+      ["strict", "Ask for Everything", "Pauses for confirmation before every single tool call, including reads."],
+      ["autonomous", "Trusted Co-Pilot", "Runs workspace reads, edits & tests hands-free with live HUD cards. Destructive commands still ask; speaking stops in <30 ms."],
+    ];
+    body = modes.map(([id, title, desc]) => `
+      <button class="optcard ${st.permission_mode === id ? "on" : ""}" data-pmode="${id}">
+        <div><b>${esc(title)}</b><small>${esc(desc)}</small></div></button>`).join("");
+  }
+
+  $("panel").innerHTML = `
+    <div class="stephead"><span>Co-Pilot Setup · Step ${st.step + 1} of 4</span>
+      <button class="link" id="stVoiceToggle">${st.voiceGuide ? "Voice guide: On" : "Voice guide: Muted"}</button></div>
+    <div class="guidebox">${esc(stepLines[st.step])}</div>
+    ${body}
+    <div class="row" style="margin-top:14px">
+      ${st.step > 0 ? `<button class="ghost" id="stBack" style="flex:1;margin:0">Back</button>` : `<button class="ghost" id="stCancel" style="flex:1;margin:0">Later</button>`}
+      ${st.step < 3
+        ? `<button class="go" id="stNext" style="flex:2;height:44px">Continue</button>`
+        : `<button class="go" id="stFinish" style="flex:2;height:44px" ${st.busy ? "disabled" : ""}>${st.busy ? "Connecting…" : `Start Co-Pilot with ${esc(avatarName)}`}</button>`}
+    </div>`;
+}
+
+$("panel").addEventListener("input", (e) => {
+  if (S.scene === "setup" && S.setup && e.target.id === "stWorkspace") S.setup.workspace_dir = e.target.value;
+});
+$("panel").addEventListener("change", (e) => {
+  if (S.scene !== "setup" || !S.setup) return;
+  if (e.target.id === "stSlug") {
+    S.setup.slug = e.target.value;
+    setStill(portraitOf(S.setup.slug), true);
+    renderSetupPanel(true);
+  }
+});
+$("panel").addEventListener("click", async (e) => {
+  if (S.scene !== "setup" || !S.setup) return;
+  const b = e.target.closest("button");
+  if (!b) return;
+  const st = S.setup;
+  if ($("stWorkspace")) st.workspace_dir = $("stWorkspace").value.trim();
+  if (b.id === "stVoiceToggle") { st.voiceGuide = !st.voiceGuide; if (!st.voiceGuide) stopGuideVoice(); renderSetupPanel(false); }
+  else if (b.id === "stEditMind" && st.slug) { stopGuideVoice(); setCaption(""); openEdit(st.slug, { returnToSetup: true }); }
+  else if (b.dataset.msrc) { st.import_sources.has(b.dataset.msrc) ? st.import_sources.delete(b.dataset.msrc) : st.import_sources.add(b.dataset.msrc); renderSetupPanel(false); }
+  else if (b.id === "stAutoMem") { st.auto_remember = !st.auto_remember; renderSetupPanel(false); }
+  else if (b.dataset.bgrp) { st[b.dataset.bgrp] = !st[b.dataset.bgrp]; renderSetupPanel(false); }
+  else if (b.dataset.mcp) { st.enabled_mcp.has(b.dataset.mcp) ? st.enabled_mcp.delete(b.dataset.mcp) : st.enabled_mcp.add(b.dataset.mcp); renderSetupPanel(false); }
+  else if (b.id === "stRegMcp") { st.register_mcp = !st.register_mcp; renderSetupPanel(false); }
+  else if (b.dataset.pmode) { st.permission_mode = b.dataset.pmode; renderSetupPanel(false); }
+  else if (b.id === "stCancel") { stopGuideVoice(); setCaption(""); await goHome(); }
+  else if (b.id === "stBack") { st.step = Math.max(0, st.step - 1); renderSetupPanel(true); }
+  else if (b.id === "stNext") { st.step = Math.min(3, st.step + 1); renderSetupPanel(true); }
+  else if (b.id === "stFinish") {
+    stopGuideVoice();
+    st.busy = true;
+    renderSetupPanel(false);
+    const payload = {
+      enabled: true,
+      permission_mode: st.permission_mode,
+      import_memory_sources: [...st.import_sources],
+      auto_remember: st.auto_remember,
+      enabled_mcp_servers: [...st.enabled_mcp],
+      builtin_workspace: st.builtin_workspace,
+      builtin_shell: st.builtin_shell,
+      builtin_desktop: st.builtin_desktop,
+      register_sparklive_mcp: st.register_mcp,
+      url: ORIGIN,
+      entity: st.slug,
+    };
+    if (st.workspace_dir) payload.workspace_dir = st.workspace_dir;
+    const res = await send("/v1/copilot/setup", payload);
+    st.busy = false;
+    if (!res.ok) { toast(res.error || "Setup failed"); renderSetupPanel(false); return; }
+    S.copilot = res.status || S.copilot;
+    const targetSlug = st.slug;
+    S.setup = null;
+    setCaption("");
+    if (targetSlug && !S.needs[targetSlug]) await startCall(targetSlug);
+    else if (targetSlug) openEdit(targetSlug);
+    else await goHome();
+  }
+});
+
+function renderCopilotTab(pane) {
+  const cp = S.copilot, cfg = cp?.config || {};
+  if (!cp) {
+    pane.innerHTML = `<p class="note">Loading Co-Pilot…</p>`;
+    refreshCopilot().then(() => S.tab === "copilot" && renderDrawer());
+    return;
+  }
+  const servers = cp.mcp_servers || [], actions = cp.recent_actions || [];
+  pane.innerHTML = `
+    <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
+      <span><b style="color:#fff">Co-Pilot Autonomy</b><br><small style="color:var(--mute)">${cp.tool_count || 0} active tools · ${esc(cfg.workspace_display || "<workspace>")}</small></span>
+      <button class="chip ${cfg.enabled ? "on" : ""}" data-cp-toggle="1">${cfg.enabled ? "Enabled" : "Off"}</button>
+    </div>
+    <p class="cap">Workspace Folder</p>
+    <div class="pair" style="margin:0 0 14px">
+      <input id="cpWorkspaceInput" value="${esc(cfg.workspace_dir || cfg.workspace_display || "")}" placeholder="~/git/my-project" style="flex:1;padding:9px 12px;border-radius:10px;background:rgba(0,0,0,.26);border:1px solid var(--line-2);outline:0" />
+      <button class="mini" data-cp-ws="1">Set</button>
+    </div>
+    <p class="cap">Permission Control</p>
+    <div class="seg3">
+      ${[["supervised", "Ask first"], ["strict", "Ask all"], ["autonomous", "Autonomous"]].map(([id, lbl]) =>
+        `<button data-cp-mode="${id}" class="${(cfg.permission_mode || "supervised") === id ? "on" : ""}">${lbl}</button>`).join("")}
+    </div>
+    <p class="note">${cfg.permission_mode === "autonomous"
+      ? "Runs workspace reads, edits & tests autonomously; destructive commands still ask and speaking interrupts in <30 ms."
+      : cfg.permission_mode === "strict"
+      ? "Asks permission before every tool call, including read-only checks."
+      : "Auto-runs safe reads; asks you (by voice or click) before edits, commands, or external MCP mutations."}</p>
+    ${(cp.session_allow_tools || []).length ? `<button class="ghost" data-cp-reset-sess="1">Reset ${cp.session_allow_tools.length} session-allowed tool(s)</button>` : ""}
+    <p class="cap">Built-in Capabilities</p>
+    <div class="row" style="margin-bottom:16px">
+      ${[["builtin_workspace", "Files & Search"], ["builtin_shell", "Terminal"], ["builtin_desktop", "Desktop"], ["builtin_memory", "Memory"], ["stage_project_diffs", "Stage diffs"]].map(([k, lbl]) =>
+        `<button class="chip ${k === "stage_project_diffs" ? (cfg[k] ? "on" : "") : (cfg[k] !== false ? "on" : "")}" data-cp-flag="${k}">${lbl}</button>`).join("")}
+    </div>
+    <p class="cap">External MCP Connectors</p>
+    ${servers.length ? servers.map((srv) => `
+      <div class="memrow"><div class="memhead">
+        <i class="dot ${srv.connected ? "ok" : srv.error ? "bad" : ""}"></i>
+        <b>${esc(srv.name)}</b><span class="hudtag">${esc(srv.source)}</span>
+        <button class="chip ${srv.enabled ? "on" : ""}" style="padding:4px 10px;font-size:12.5px" data-cp-mcp="${esc(srv.id)}">${srv.enabled ? "On" : "Connect"}</button>
+      </div>
+      <div class="membody" style="font-size:12.5px;color:var(--mute)">${esc(srv.command_label)}${srv.tool_count ? ` · ${srv.tool_count} tools` : ""}${srv.error ? ` · ${esc(srv.error)}` : ""}</div></div>`).join("")
+      : `<p class="note">No external MCP servers found in Claude Desktop, Antigravity, Claude Code, Codex, or Cursor.</p>`}
+    <div class="row" style="margin:10px 0 18px">
+      <button class="chip" data-cp-refresh="1">Refresh MCP</button>
+      <button class="chip" data-cp-install="1">Install SparkLive MCP</button>
+      <button class="chip" data-cp-wizard="1">Guided setup</button>
+    </div>
+    ${actions.length ? `<p class="cap">Recent Actions</p>${actions.slice(0, 8).map((a) => `
+      <div class="memrow"><div class="memhead"><i class="dot ${a.status === "ok" ? "ok" : a.status === "denied" ? "warn" : "bad"}"></i>
+        <b>${esc(a.headline)}</b><span class="hudtag">${esc(a.source)}</span></div>
+        <div class="membody" style="font-size:12.5px;color:var(--mute)">${esc(a.summary || "")}</div></div>`).join("")}` : ""}`;
+}
+
+function renderMemoryTab(pane) {
+  const sources = (S.copilot?.memory_sources || []).filter((s) => s.available);
+  const total = S.copilot?.memory?.total ?? S.memories.length;
+  pane.innerHTML = `
+    <p class="cap">Local Memory Vault (${total})</p>
+    <div class="pair" style="margin:0 0 12px">
+      <input id="memSearch" type="search" placeholder="Search memories…" value="${esc(S.memQuery)}" style="flex:1;padding:9px 12px;border-radius:10px;background:rgba(0,0,0,.26);border:1px solid var(--line-2);outline:0" />
+      <button class="mini" data-mem-find="1">Find</button>
+    </div>
+    <div class="pair" style="margin:0 0 14px">
+      <input id="memAddInput" maxlength="500" placeholder="Remember a preference, stack rule, or goal…" style="flex:1;padding:9px 12px;border-radius:10px;background:rgba(0,0,0,.26);border:1px solid var(--line-2);outline:0" />
+      <button class="mini" data-mem-add="1">Save</button>
+    </div>
+    ${sources.length ? `<p class="cap">Sync From External Agents</p><div class="row" style="margin-bottom:16px">
+      ${sources.map((s) => `<button class="chip" data-mem-import="${esc(s.id)}">${esc(s.id)} (${s.card_count})</button>`).join("")}
+      <button class="chip on" data-mem-import="all">Sync all</button>
+    </div>` : ""}
+    <div id="memList">
+      ${S.memories.length ? S.memories.map((m) => `
+        <div class="memrow">
+          <div class="memhead">
+            <button class="icon" style="width:24px;height:24px;color:${m.pinned ? "var(--amber)" : "var(--faint)"}" data-mem-pin="${esc(m.id)}" title="${m.pinned ? "Unpin" : "Pin to every call"}">${I.pin}</button>
+            <b>${esc(m.title)}</b>
+            <span class="hudtag">${esc(m.source)}</span>
+            <button class="icon bin" style="width:24px;height:24px" data-mem-del="${esc(m.id)}" title="Delete">${I.bin}</button>
+          </div>
+          <div class="membody">${esc(m.content)}</div>
+        </div>`).join("") : `<p class="note">No memories stored yet. Add a note above or sync from Claude Code / Antigravity / Workspace.</p>`}
+    </div>`;
+}
+
+$("pane").addEventListener("click", async (e) => {
+  const b = e.target.closest("button");
+  if (!b) return;
+  if (S.tab === "copilot") {
+    const cfg = S.copilot?.config || {};
+    if (b.dataset.cpToggle) {
+      const r = await send("/v1/copilot/config", { enabled: !cfg.enabled });
+      if (r.ok) { S.copilot = r.status; drawDock(); renderDrawer(); if (S.scene === "home") renderHome(); }
+    } else if (b.dataset.cpWs) {
+      const wsVal = $("cpWorkspaceInput")?.value.trim() || "";
+      if (!wsVal) return $("cpWorkspaceInput")?.focus();
+      const r = await send("/v1/copilot/config", { workspace_dir: wsVal });
+      if (r.ok) { S.copilot = r.status; renderDrawer(); toast(`Workspace set to ${r.config?.workspace_display || wsVal}`); }
+      else toast(r.error);
+    } else if (b.dataset.cpMode) {
+      const r = await send("/v1/copilot/config", { permission_mode: b.dataset.cpMode });
+      if (r.ok) { S.copilot = r.status; drawDock(); renderDrawer(); }
+    } else if (b.dataset.cpFlag) {
+      const nextVal = b.dataset.cpFlag === "stage_project_diffs" ? !cfg.stage_project_diffs : (cfg[b.dataset.cpFlag] === false);
+      const r = await send("/v1/copilot/config", { [b.dataset.cpFlag]: nextVal });
+      if (r.ok) { S.copilot = r.status; renderDrawer(); }
+    } else if (b.dataset.cpMcp) {
+      const cur = new Set(cfg.enabled_mcp_servers || []);
+      cur.has(b.dataset.cpMcp) ? cur.delete(b.dataset.cpMcp) : cur.add(b.dataset.cpMcp);
+      b.disabled = true;
+      const r = await send("/v1/copilot/config", { enabled_mcp_servers: [...cur] });
+      if (r.ok) { S.copilot = r.status; renderDrawer(); } else toast(r.error);
+    } else if (b.dataset.cpResetSess) {
+      const r = await send("/v1/copilot/config", { clear_session_allows: true });
+      if (r.ok) { S.copilot = r.status; renderDrawer(); }
+    } else if (b.dataset.cpRefresh) {
+      b.disabled = true;
+      await send("/v1/copilot/mcp/refresh", {});
+      await refreshCopilot();
+      renderDrawer();
+    } else if (b.dataset.cpInstall) {
+      const r = await send("/v1/copilot/mcp/install", { targets: ["all"], url: ORIGIN, entity: S.slug });
+      if (r.ok) toast("Registered SparkLive MCP server in Claude Desktop, Antigravity & Claude Code.");
+      else toast(r.error);
+    } else if (b.dataset.cpWizard) {
+      closeDrawer();
+      await openAssistedSetup(S.slug);
+    }
+  } else if (S.tab === "memory") {
+    if (b.dataset.memFind) {
+      await loadMemories($("memSearch")?.value.trim() || "");
+      renderDrawer();
+    } else if (b.dataset.memAdd) {
+      const val = $("memAddInput")?.value.trim() || "";
+      if (!val) return $("memAddInput")?.focus();
+      const r = await send("/v1/memory", { content: val, kind: "preference", pinned: true });
+      if (!r.ok) return toast(r.error);
+      await loadMemories(S.memQuery);
+      renderDrawer();
+    } else if (b.dataset.memImport) {
+      b.disabled = true;
+      const srcs = b.dataset.memImport === "all" ? ["all"] : [b.dataset.memImport];
+      const r = await send("/v1/memory/import", { sources: srcs });
+      if (!r.ok) toast(r.error);
+      else toast(`Synced ${r.imported} new and ${r.updated} existing notes into local memory.`);
+      await Promise.all([refreshCopilot(), loadMemories(S.memQuery)]);
+      renderDrawer();
+    } else if (b.dataset.memPin) {
+      const cur = S.memories.find((x) => x.id === b.dataset.memPin);
+      if (!cur) return;
+      await send(`/v1/memory/${encodeURIComponent(cur.id)}`, { pinned: !cur.pinned }, "PUT");
+      await loadMemories(S.memQuery);
+      renderDrawer();
+    } else if (b.dataset.memDel) {
+      await j(`/v1/memory/${encodeURIComponent(b.dataset.memDel)}`, { method: "DELETE" });
+      await loadMemories(S.memQuery);
+      renderDrawer();
+    }
+  }
+});
+$("pane").addEventListener("keydown", async (e) => {
+  if (e.key !== "Enter") return;
+  if (S.tab === "copilot" && e.target.id === "cpWorkspaceInput") { e.preventDefault(); $("pane").querySelector("[data-cp-ws]")?.click(); }
+  if (S.tab !== "memory") return;
+  if (e.target.id === "memSearch") { e.preventDefault(); await loadMemories(e.target.value.trim()); renderDrawer(); }
+  else if (e.target.id === "memAddInput") { e.preventDefault(); $("pane").querySelector("[data-mem-add]")?.click(); }
 });
 
 /* ---------- drawer: expression, motion, mind, engine ---------- */
@@ -1473,14 +2188,24 @@ function openDrawer(tab) {
   S.tab = tab || S.tab;
   document.body.classList.add("drawer");
   $("bMore").classList.add("on");
-  $("tabs").querySelectorAll("[data-tab]").forEach((b) => (b.hidden = S.scene !== "call" && b.dataset.tab !== "engine"));
+  const homeAllowed = new Set(["copilot", "memory", "engine"]);
+  $("tabs").querySelectorAll("[data-tab]").forEach((b) => (b.hidden = S.scene !== "call" && !homeAllowed.has(b.dataset.tab)));
+  if (S.tab === "memory" && !S.memories.length) loadMemories("").then(() => S.tab === "memory" && renderDrawer());
+  if (S.tab === "copilot") refreshCopilot().then(() => S.tab === "copilot" && renderDrawer());
   renderDrawer();
 }
 function closeDrawer() { document.body.classList.remove("drawer"); $("bMore").classList.remove("on"); }
 $("bMore").addEventListener("click", () => (document.body.classList.contains("drawer") ? closeDrawer() : openDrawer()));
-$("gear").addEventListener("click", () => (document.body.classList.contains("drawer") ? closeDrawer() : openDrawer("engine")));
+$("gear").addEventListener("click", () => (document.body.classList.contains("drawer") ? closeDrawer() : openDrawer("copilot")));
 $("drawerX").addEventListener("click", closeDrawer);
-$("tabs").addEventListener("click", (e) => { const t = e.target.closest("[data-tab]")?.dataset.tab; if (t) { S.tab = t; renderDrawer(); } });
+$("tabs").addEventListener("click", (e) => {
+  const t = e.target.closest("[data-tab]")?.dataset.tab;
+  if (!t) return;
+  S.tab = t;
+  if (t === "memory") loadMemories(S.memQuery).then(() => S.tab === "memory" && renderDrawer());
+  if (t === "copilot") refreshCopilot().then(() => S.tab === "copilot" && renderDrawer());
+  renderDrawer();
+});
 
 async function loadMotion() {
   const slug = S.slug;
@@ -1498,6 +2223,8 @@ const playCls = (id) => (S.playing[id] === "asking" ? " busy" : S.playing[id] ? 
 function renderDrawer() {
   $("tabs").querySelectorAll("[data-tab]").forEach((b) => b.classList.toggle("on", b.dataset.tab === S.tab));
   const pane = $("pane");
+  if (S.tab === "copilot") return renderCopilotTab(pane);
+  if (S.tab === "memory") return renderMemoryTab(pane);
   if (S.tab === "express") {
     const ready = clips().filter((c) => c.status === "ready" && c.category !== "idle");
     pane.innerHTML = `
@@ -1654,7 +2381,7 @@ async function play(id) {
 }
 $("pane").addEventListener("click", (e) => {
   const b = e.target.closest("button");
-  if (!b || S.tab === "mind") return;
+  if (!b || S.tab === "mind" || S.tab === "copilot" || S.tab === "memory") return;
   if (b.dataset.mood) { S.mood = b.dataset.mood; S.client?.direct({ mood: b.dataset.mood }); drawTag(); renderDrawer(); }
   else if (b.dataset.play) play(b.dataset.play);
   else if (b.dataset.forge) remake(b.dataset.forge);
@@ -1691,21 +2418,30 @@ $("pane").addEventListener("input", (e) => {  // a move being described outlives
 });
 
 /* ---------- keys, boot ---------- */
+let lastEscAt = 0;
 window.addEventListener("keydown", (e) => {
   const typing = /^(INPUT|TEXTAREA|SELECT)$/.test(document.activeElement?.tagName || "");
   if (document.querySelector("dialog[open]")) return;  // Escape answers the question, and closes nothing behind it
   if (e.key === "Escape") {
+    const now = performance.now();
+    if (S.scene === "call" && !e.repeat && now - lastEscAt <= 400) {
+      lastEscAt = 0;
+      e.preventDefault();
+      void triggerEmergencyStop("double_escape");
+      return;
+    }
+    if (!e.repeat) lastEscAt = now;
     if (document.body.classList.contains("drawer")) closeDrawer();
     else if (document.body.classList.contains("typing")) closeSay();
     else if (S.scene === "mind" && S.draft) showVoice();
     else if (S.scene === "voice") go("face");
-    else if (S.scene === "face" || (S.scene === "mind" && S.edit)) goHome();
+    else if (S.scene === "face" || S.scene === "setup" || (S.scene === "mind" && S.edit)) { stopGuideVoice(); setCaption(""); goHome(); }
   } else if (S.scene === "call" && !typing && e.key.length === 1 && !e.metaKey && !e.ctrlKey && !e.altKey) openSay();
-});
+}, true);
 
 $("gear").innerHTML = I.gear;
 $("askGo").innerHTML = I.spark;
-$("bCam").innerHTML = I.cam; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
+$("bCam").innerHTML = I.cam; $("bScreen").innerHTML = I.screen; $("bCopilot").innerHTML = I.shield; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
 $("drawerX").innerHTML = I.x;
 drawDock();
 
@@ -1714,6 +2450,7 @@ async function boot() {
   renderHome();
   const hash = window.location.hash.toLowerCase();
   if (S.health && (!entities().length || hash === "#studio" || window.location.pathname.startsWith("/studio"))) startNew();
+  else if ((hash === "#copilot" || hash === "#skydive" || hash === "#setup") && S.health) openAssistedSetup(S.health.entity || "");
   else if ((hash === "#bot" || hash === "#agent" || hash === "#mind") && S.health?.entity) openEdit(S.health.entity);
   setInterval(async () => {
     const seen = () => JSON.stringify([entities(), S.health?.entity, Boolean(S.health), S.needs]);
