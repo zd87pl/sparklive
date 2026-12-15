@@ -130,5 +130,113 @@ class ClaudeOverTheApi(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(sorted(other), ["max_tokens", "messages", "model", "stream", "system"])
 
 
+FAKE_COWORK_CLAUDE = r'''#!/usr/bin/env python3
+import json, sys
+
+for line in sys.stdin:
+    msg = json.loads(line)
+    if msg.get("type") != "user":
+        continue
+    blocks = msg["message"]["content"]
+    has_img = any(b.get("type") == "image" and b.get("source", {}).get("data") == "QUJD" for b in blocks)
+    # 1. Pre-tool spoken chunk (no trailing space, testing multi-message space insertion)
+    sys.stdout.write(json.dumps({"type": "stream_event", "event": {"type": "message_start", "message": {"id": "m1"}}}) + "\n")
+    sys.stdout.write(json.dumps({"type": "stream_event", "event": {"type": "content_block_delta", "delta": {"type": "text_delta", "text": "Checking screen."}}}) + "\n")
+    sys.stdout.write(json.dumps({"type": "assistant", "message": {"id": "m1", "content": [
+        {"type": "text", "text": "Checking screen."},
+        {"type": "tool_use", "id": "tu_1", "name": "Bash", "input": {"command": "pytest -q", "description": "Run tests"}},
+    ]}}) + "\n")
+    sys.stdout.flush()
+
+    # 2. Ask host for permission via stdio control_request
+    sys.stdout.write(json.dumps({
+        "type": "control_request",
+        "request_id": "perm_1",
+        "request": {"subtype": "can_use_tool", "tool_name": "Bash", "input": {"command": "pytest -q"}},
+    }) + "\n")
+    sys.stdout.flush()
+    resp_line = sys.stdin.readline()
+    perm = json.loads(resp_line)["response"]["response"]
+    allowed = perm.get("behavior") == "allow"
+
+    # 3. Emit tool_result + second assistant message
+    sys.stdout.write(json.dumps({"type": "user", "message": {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "tu_1", "content": "12 passed" if allowed else "denied", "is_error": not allowed}
+    ]}}) + "\n")
+    final_txt = f"Image={has_img}, allowed={allowed}."
+    sys.stdout.write(json.dumps({"type": "assistant", "message": {"id": "m2", "content": [{"type": "text", "text": final_txt}]}}) + "\n")
+    sys.stdout.write(json.dumps({"type": "result", "subtype": "success", "is_error": False}) + "\n")
+    sys.stdout.flush()
+'''
+
+
+class ClaudeCoworkVisionHudAndPermissionTests(unittest.IsolatedAsyncioTestCase):
+    async def test_cowork_forwards_screen_image_emits_hud_actions_and_gates_permissions(self) -> None:
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        binary = Path(tmp.name) / "claude-cowork"
+        binary.write_text(FAKE_COWORK_CLAUDE)
+        os.chmod(binary, 0o755)
+
+        seen_approvals: list[tuple[str, dict]] = []
+
+        async def _approve(tool_name: str, tool_input: dict, _cancel) -> tuple[bool, str]:
+            seen_approvals.append((tool_name, tool_input))
+            return True, "allow_once"
+
+        bot = ClaudeCodeAdapter(
+            binary=str(binary),
+            cowork_mode=True,
+            approval_handler=_approve,
+        )
+        self.addAsyncCleanup(bot.close)
+
+        texts: list[str] = []
+        actions: list[dict] = []
+        async for ev in bot.stream_turn("Run tests on this screen", snapshot_b64="data:image/jpeg;base64,QUJD"):
+            if ev.kind == "text_delta":
+                texts.append(ev.text)
+            elif ev.kind == "action":
+                actions.append(ev.meta)
+
+        self.assertEqual("".join(texts), "Checking screen. Image=True, allowed=True.")
+        self.assertEqual(len(seen_approvals), 1)
+        self.assertEqual(seen_approvals[0][0], "Bash")
+        self.assertEqual([a["status"] for a in actions], ["running", "ok"])
+        self.assertEqual(actions[0]["source"], "cowork")
+        self.assertIn("pytest -q", actions[0]["headline"])
+        self.assertEqual(actions[1]["summary"], "12 passed")
+
+
+class FakeCoworkClaudeWithArgs(unittest.IsolatedAsyncioTestCase):
+    async def test_permission_prompt_stdio_passes_manual_permission_mode(self) -> None:
+        import json
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        args_file = Path(tmp.name) / "argv.json"
+        binary = Path(tmp.name) / "claude-argv"
+        binary.write_text(
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            f"open({str(args_file)!r}, 'w').write(json.dumps(sys.argv[1:]))\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('type') == 'user':\n"
+            "        sys.stdout.write(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'content': [{'type': 'text', 'text': 'ok'}]}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+        )
+        os.chmod(binary, 0o755)
+        bot = ClaudeCodeAdapter(binary=str(binary), cowork_mode=True)
+        self.addAsyncCleanup(bot.close)
+        out = [ev.text async for ev in bot.stream_turn("ping") if ev.kind == "text_delta"]
+        self.assertEqual("".join(out), "ok")
+        argv = json.loads(args_file.read_text())
+        self.assertIn("--permission-prompt-tool", argv)
+        self.assertIn("--permission-mode", argv)
+        self.assertEqual(argv[argv.index("--permission-mode") + 1], "manual")
+
+
 if __name__ == "__main__":
     unittest.main()

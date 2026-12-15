@@ -27,9 +27,11 @@ import importlib.util
 import io
 import json
 import os
+from pathlib import Path
 import shlex
 import shutil
 import sys
+import time
 import urllib.parse
 import uuid
 from typing import Any, AsyncIterator
@@ -742,8 +744,108 @@ class AnthropicSSEAdapter(BotAdapter):
             yield BotEvent(kind="error", error=str(exc))
 
 
+def resolve_claude_binary(explicit: str = "", *, prefer_desktop_cowork: bool = False) -> str:
+    """Resolve the best available `claude` CLI binary (preferring Claude Desktop's Cowork engine when requested)."""
+    clean = str(explicit or "").strip()
+    if clean and clean != "claude":
+        return clean
+    if sys.platform == "darwin":
+        desktop_cowork = (
+            Path.home()
+            / "Library"
+            / "Application Support"
+            / "Claude"
+            / "claude-code-fixed"
+            / "a"
+            / "claude.app"
+            / "Contents"
+            / "MacOS"
+            / "claude"
+        )
+        if prefer_desktop_cowork and desktop_cowork.is_file() and os.access(desktop_cowork, os.X_OK):
+            return str(desktop_cowork)
+        on_path = shutil.which("claude")
+        if on_path:
+            return on_path
+        if desktop_cowork.is_file() and os.access(desktop_cowork, os.X_OK):
+            return str(desktop_cowork)
+    return shutil.which("claude") or (clean or "claude")
+
+
+def discover_cowork_user_files_dir(home: Path | None = None) -> str:
+    """Return Claude Desktop's configured `coworkUserFilesPath` (e.g. `~/Claude`) when present on disk."""
+    base_home = Path(home).expanduser() if home is not None else Path.home()
+    cfg_path = base_home / "Library" / "Application Support" / "Claude" / "claude_desktop_config.json"
+    try:
+        if cfg_path.is_file():
+            doc = json.loads(cfg_path.read_text(encoding="utf-8-sig"))
+            raw = str((doc if isinstance(doc, dict) else {}).get("coworkUserFilesPath") or "").strip()
+            if raw:
+                p = Path(raw).expanduser()
+                if p.is_dir():
+                    return str(p)
+    except (OSError, ValueError):
+        pass
+    fallback = base_home / "Claude"
+    return str(fallback) if fallback.is_dir() else ""
+
+
+def _summarize_claude_tool_card(
+    tool_id: str,
+    tool_name: str,
+    tool_input: dict[str, Any],
+    *,
+    source: str = "cowork",
+) -> dict[str, Any]:
+    raw = str(tool_name or "tool").strip()
+    low = raw.lower()
+    risk = "write"
+    summary = ""
+    if low == "read":
+        risk = "read"
+        fp = Path(str(tool_input.get("file_path") or tool_input.get("path") or "file")).name
+        headline = f"Reading {fp}"
+    elif low in ("glob", "grep", "ls"):
+        risk = "read"
+        pat = str(tool_input.get("pattern") or tool_input.get("query") or tool_input.get("path") or "")[:44]
+        headline = f"Searching {pat or 'workspace'}"
+    elif low in ("edit", "write", "multiedit", "notebookedit"):
+        risk = "write"
+        fp = Path(str(tool_input.get("file_path") or tool_input.get("path") or "file")).name
+        headline = f"Editing {fp}"
+    elif low == "bash":
+        risk = "exec"
+        cmd = str(tool_input.get("command") or "").strip()
+        headline = f"Running `{cmd[:56]}`" if cmd else "Running terminal command"
+        summary = str(tool_input.get("description") or "")[:80]
+    elif low in ("websearch", "webfetch"):
+        risk = "read"
+        q = str(tool_input.get("query") or tool_input.get("url") or "")[:48]
+        headline = f"Searching web: {q}" if q else f"Cowork · {raw}"
+    else:
+        risk = "read" if low.startswith(("get", "list", "read", "search")) else "write"
+        pretty = raw.removeprefix("mcp__").replace("__", " · ")
+        headline = pretty[:64]
+    return {
+        "id": tool_id or f"cw_{uuid.uuid4().hex[:8]}",
+        "tool_name": raw,
+        "source": source,
+        "risk": risk,
+        "headline": headline,
+        "status": "running",
+        "summary": summary or "Running…",
+        "detail": json.dumps(tool_input, ensure_ascii=False)[:600] if tool_input else "",
+        "at": time.time(),
+    }
+
+
+_COWORK_DISALLOWED_MCP_VOICE_TOOLS = (
+    "mcp__sparklive__avatar_speak,mcp__sparklive__avatar_converse,mcp__sparklive__avatar_listen"
+)
+
+
 class ClaudeCodeAdapter(BotAdapter):
-    """Persistent streaming Claude Code CLI session (`claude --input-format stream-json --output-format stream-json`)."""
+    """Persistent streaming Claude Code / Cowork CLI session (`claude --input-format stream-json --output-format stream-json`)."""
 
     name = "claude-code"
 
@@ -753,11 +855,18 @@ class ClaudeCodeAdapter(BotAdapter):
         cwd: str | None = None,
         extra_args: list[str] | None = None,
         system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        *,
+        cowork_mode: bool = False,
+        permission_prompt_stdio: bool = False,
+        approval_handler: Any = None,
     ) -> None:
-        self.binary = binary
+        self.cowork_mode = bool(cowork_mode)
+        self.binary = resolve_claude_binary(binary, prefer_desktop_cowork=self.cowork_mode) if self.cowork_mode else binary
         self.cwd = cwd
         self.extra_args = list(extra_args or [])
         self.system_prompt = system_prompt
+        self.permission_prompt_stdio = bool(permission_prompt_stdio or cowork_mode or approval_handler is not None)
+        self.approval_handler = approval_handler
         self._proc: asyncio.subprocess.Process | None = None
         self._lock = asyncio.Lock()
         self._replying = False  # a message went in and its closing `result` has not come out yet
@@ -766,6 +875,19 @@ class ClaudeCodeAdapter(BotAdapter):
         if self._proc is not None and self._proc.returncode is None:
             return self._proc
         self._replying = False
+        extra = list(self.extra_args)
+        joined_flags = " ".join(extra)
+        if self.permission_prompt_stdio:
+            if "--permission-prompt-tool" not in joined_flags:
+                extra.extend(["--permission-prompt-tool", "stdio"])
+            if "--permission-mode" not in joined_flags and "--dangerously-skip-permissions" not in joined_flags:
+                extra.extend(["--permission-mode", "manual"])
+        if self.cowork_mode:
+            if "--disallowedTools" not in joined_flags and "--disallowed-tools" not in joined_flags:
+                extra.extend(["--disallowedTools", _COWORK_DISALLOWED_MCP_VOICE_TOOLS])
+            cowork_dir = discover_cowork_user_files_dir()
+            if cowork_dir and "--add-dir" not in joined_flags:
+                extra.extend(["--add-dir", cowork_dir])
         cmd = [
             self.binary,
             "--print",
@@ -777,7 +899,7 @@ class ClaudeCodeAdapter(BotAdapter):
             "--include-partial-messages",
             "--append-system-prompt",
             self.system_prompt,
-            *self.extra_args,
+            *extra,
         ]
         self._proc = await asyncio.create_subprocess_exec(
             *cmd,
@@ -785,7 +907,7 @@ class ClaudeCodeAdapter(BotAdapter):
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.DEVNULL,
             cwd=self.cwd,
-            limit=4 * 1024 * 1024,
+            limit=8 * 1024 * 1024,
         )
         return self._proc
 
@@ -812,6 +934,60 @@ class ClaudeCodeAdapter(BotAdapter):
     async def _ask_to_stop(self, proc: asyncio.subprocess.Process) -> None:
         stop = {"type": "control_request", "request_id": uuid.uuid4().hex, "request": {"subtype": "interrupt"}}
         await self._send(proc, stop)
+
+    async def _answer_permission_request(
+        self,
+        proc: asyncio.subprocess.Process,
+        evt: dict[str, Any],
+        cancel_event: asyncio.Event | None,
+    ) -> None:
+        req_id = str(evt.get("request_id") or "")
+        req_obj = evt.get("request") if isinstance(evt.get("request"), dict) else {}
+        if not req_id or req_obj.get("subtype") != "can_use_tool":
+            return
+        tool_name = str(req_obj.get("tool_name") or "tool")
+        tool_input = req_obj.get("input") if isinstance(req_obj.get("input"), dict) else {}
+        allowed = True
+        reason = "Allowed"
+        if self.approval_handler is not None:
+            try:
+                res = self.approval_handler(tool_name, tool_input, cancel_event)
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, tuple):
+                    allowed, reason = bool(res[0]), str(res[1] or "")
+                else:
+                    allowed = bool(res)
+            except Exception as exc:
+                allowed, reason = False, f"Permission check failed: {exc}"
+        else:
+            # Without a live UI approval bridge, refuse high-hazard shell commands and allow normal work
+            try:
+                from .copilot import check_command_hazard
+
+                if tool_name.lower() == "bash":
+                    hz, hz_why = check_command_hazard("workspace_run_command", {"command": str(tool_input.get("command") or "")})
+                    if hz:
+                        allowed, reason = False, f"High-impact command blocked ({hz_why})"
+            except Exception:
+                pass
+
+        inner_resp: dict[str, Any] = (
+            {"behavior": "allow", "updatedInput": tool_input}
+            if allowed
+            else {"behavior": "deny", "message": reason or "User denied permission for this action."}
+        )
+        await self._send(
+            proc,
+            {
+                "type": "control_response",
+                "response": {
+                    "subtype": "success",
+                    "request_id": req_id,
+                    "response": inner_resp,
+                },
+            },
+        )
 
     async def close(self) -> None:
         if self._proc is not None and self._proc.returncode is None:
@@ -864,9 +1040,23 @@ class ClaudeCodeAdapter(BotAdapter):
                 proc = await self._finish_last_reply(proc)
             assert proc.stdout is not None
             prompt = f"{system_hint}\n\n{user_text}" if system_hint else user_text
+            content_blocks: list[dict[str, Any]] = [{"type": "text", "text": prompt}]
+            if snapshot_b64:
+                raw_snap = snapshot_b64.strip()
+                mime = "image/jpeg"
+                if raw_snap.startswith("data:") and "," in raw_snap:
+                    hdr, raw_snap = raw_snap.split(",", 1)
+                    mime = hdr[5:].split(";", 1)[0].strip() or "image/jpeg"
+                if raw_snap:
+                    content_blocks.append(
+                        {
+                            "type": "image",
+                            "source": {"type": "base64", "media_type": mime, "data": raw_snap.strip()},
+                        }
+                    )
             msg = {
                 "type": "user",
-                "message": {"role": "user", "content": [{"type": "text", "text": prompt}]},
+                "message": {"role": "user", "content": content_blocks},
             }
             self._replying = True  # before the write: a stop that arrives while it drains still counts
             if not await self._send(proc, msg):
@@ -874,7 +1064,13 @@ class ClaudeCodeAdapter(BotAdapter):
                 yield BotEvent(kind="error", error="claude exited")
                 return
 
-            emitted_text = ""
+            msg_emitted = ""
+            total_emitted_ends_ws = True
+            has_any_emitted = False
+            current_msg_id = ""
+            active_cards: dict[str, dict[str, Any]] = {}
+            hud_source = "cowork" if self.cowork_mode else "claude"
+
             while True:
                 if cancel_event and cancel_event.is_set():
                     await self.notify_barge_in()
@@ -895,22 +1091,81 @@ class ClaudeCodeAdapter(BotAdapter):
                 except json.JSONDecodeError:
                     continue
                 etype = evt.get("type")
+                if etype == "control_request":
+                    await self._answer_permission_request(proc, evt, cancel_event)
+                    continue
                 if etype == "stream_event":
                     inner = evt.get("event") or {}
-                    if inner.get("type") == "content_block_delta":
+                    itype = inner.get("type")
+                    if itype == "message_start":
+                        mid = str((inner.get("message") or {}).get("id") or "")
+                        if mid and mid != current_msg_id:
+                            current_msg_id = mid
+                            msg_emitted = ""
+                    elif itype == "content_block_delta":
                         delta = inner.get("delta") or {}
                         if delta.get("type") == "text_delta" and delta.get("text"):
                             chunk = str(delta["text"])
-                            emitted_text += chunk
+                            if has_any_emitted and not msg_emitted and not total_emitted_ends_ws and not chunk[0].isspace():
+                                chunk = " " + chunk
+                            msg_emitted += str(delta["text"])
+                            has_any_emitted = True
+                            total_emitted_ends_ws = chunk[-1].isspace()
                             yield BotEvent(kind="text_delta", text=chunk)
                 elif etype == "assistant":
+                    m_obj = evt.get("message") or {}
+                    mid = str(m_obj.get("id") or "")
+                    if mid and mid != current_msg_id:
+                        current_msg_id = mid
+                        msg_emitted = ""
+                    content = m_obj.get("content") or []
+                    for blk in content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_use":
+                            tid = str(blk.get("id") or "")
+                            if tid and tid not in active_cards:
+                                card = _summarize_claude_tool_card(
+                                    tid,
+                                    str(blk.get("name") or "tool"),
+                                    blk.get("input") if isinstance(blk.get("input"), dict) else {},
+                                    source=hud_source,
+                                )
+                                active_cards[tid] = card
+                                yield BotEvent(kind="action", meta=card)
                     # Non-partial fallback if CLI emits complete assistant message
-                    content = ((evt.get("message") or {}).get("content")) or []
                     full = "".join(b.get("text", "") for b in content if isinstance(b, dict) and b.get("type") == "text")
-                    if full and full.startswith(emitted_text) and len(full) > len(emitted_text):
-                        diff = full[len(emitted_text) :]
-                        emitted_text = full
+                    if full and full.startswith(msg_emitted) and len(full) > len(msg_emitted):
+                        diff = full[len(msg_emitted) :]
+                        if has_any_emitted and not msg_emitted and not total_emitted_ends_ws and not diff[0].isspace():
+                            diff = " " + diff
+                        msg_emitted = full
+                        has_any_emitted = True
+                        total_emitted_ends_ws = diff[-1].isspace()
                         yield BotEvent(kind="text_delta", text=diff)
+                elif etype == "user":
+                    u_content = ((evt.get("message") or {}).get("content")) or []
+                    for blk in u_content:
+                        if isinstance(blk, dict) and blk.get("type") == "tool_result":
+                            tid = str(blk.get("tool_use_id") or "")
+                            base_card = active_cards.get(tid)
+                            if base_card is not None:
+                                is_err = bool(blk.get("is_error"))
+                                raw_res = blk.get("content")
+                                if isinstance(raw_res, list):
+                                    res_txt = "\n".join(
+                                        str(x.get("text") or "") for x in raw_res if isinstance(x, dict) and x.get("text")
+                                    )
+                                else:
+                                    res_txt = str(raw_res or "")
+                                first_line = next((ln.strip() for ln in res_txt.splitlines() if ln.strip()), "")
+                                done_card = {
+                                    **base_card,
+                                    "status": "error" if is_err else "ok",
+                                    "summary": (first_line[:72] if first_line else ("Failed" if is_err else "Completed")),
+                                    "detail": res_txt[:1500] if res_txt else base_card.get("detail", ""),
+                                    "at": time.time(),
+                                }
+                                active_cards[tid] = done_card
+                                yield BotEvent(kind="action", meta=done_card)
                 elif etype == "result":
                     self._replying = False
                     if evt.get("is_error"):
@@ -1663,19 +1918,89 @@ class AgentWSAdapter(BotAdapter):
         self._connected_evt = asyncio.Event()
         self.agent_info: dict[str, Any] = {}
         self.avatar: str = ""  # the avatar on the call, told to the bot with each turn
+        self._listening_until: float = 0.0
+        self._listening_explicit: bool = False
+        self._uses_explicit_listening: bool = False
+        self._listening_entity: str = ""
+        self._takeover: bool = False
+        self.approval_handler: Any = None
 
     @property
     def connected(self) -> bool:
         return self._ws is not None and not self._ws.closed
 
+    def is_actively_listening(self, entity: str = "") -> bool:
+        """True while an external MCP client (`avatar_listen` / `avatar_converse`) or `sparklive attach` takeover session is active."""
+        if not self.connected:
+            return False
+        if not self._takeover and time.monotonic() >= self._listening_until:
+            return False
+        if self._listening_entity and entity and self._listening_entity != entity:
+            return False
+        return True
+
+    def consume_implicit_listen(self) -> None:
+        if not self._listening_explicit and not self._takeover:
+            self._listening_until = 0.0
+
+    def _schedule_implicit_expiry(self, ws: Any) -> None:
+        """If a legacy MCP `/ws/agent` client (one without `agent.listening`) stays idle past its
+        listen window with no turn in flight, close the socket so a future `avatar_listen` /
+        `avatar_converse` reconnects and re-announces `agent.hello`."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+
+        async def _expire_when_idle() -> None:
+            while self._ws is ws and ws is not None and not ws.closed:
+                if self._uses_explicit_listening or self._takeover:
+                    return
+                rem = self._listening_until - time.monotonic()
+                if rem <= 0:
+                    if not self._turn_queues:
+                        await self.close_implicit_mcp_socket()
+                        return
+                    await asyncio.sleep(1.0)
+                else:
+                    await asyncio.sleep(min(rem + 0.1, 5.0))
+
+        loop.create_task(_expire_when_idle())
+
+    async def close_implicit_mcp_socket(self) -> None:
+        """Close a legacy MCP `/ws/agent` socket (one that never sent `agent.listening`) after a
+        preempted turn finishes. If the legacy MCP server is inside `avatar_converse(wait_for_reply=True)`,
+        its 250 ms wait loop immediately reconnects and re-announces `agent.hello` for the next turn;
+        if `wait_for_reply=False`, it stays closed so the avatar's configured Mind resumes immediately."""
+        ws = self._ws
+        if ws is None or self._uses_explicit_listening or self._takeover:
+            return
+        if str(self.agent_info.get("adapter") or "") != "mcp-agent":
+            return
+        self.detach(ws)
+        try:
+            await ws.close()
+        except Exception:
+            pass
+
     def attach(self, ws: Any, info: dict[str, Any] | None = None) -> None:
         self._ws = ws
         self.agent_info = dict(info or {})
+        self._listening_until = 0.0
+        self._listening_explicit = False
+        self._uses_explicit_listening = False
+        self._listening_entity = ""
+        self._takeover = False
         self._connected_evt.set()
 
     def detach(self, ws: Any) -> None:
         if self._ws is ws:
             self._ws = None
+            self._listening_until = 0.0
+            self._listening_explicit = False
+            self._uses_explicit_listening = False
+            self._listening_entity = ""
+            self._takeover = False
             self._connected_evt.clear()
             for q in list(self._turn_queues.values()):
                 q.put_nowait(BotEvent(kind="error", error="external agent disconnected"))
@@ -1685,6 +2010,32 @@ class AgentWSAdapter(BotAdapter):
         turn_id = str(msg.get("turn_id") or "")
         if mtype == "agent.hello":
             self.agent_info.update({k: v for k, v in msg.items() if k != "type"})
+            self._takeover = bool(msg.get("takeover"))
+            if self._takeover:
+                self._listening_entity = str(msg.get("entity") or "")
+            # Backward-compatibility with already-spawned mcp_server.py processes: `mcp_server.py`
+            # only connects to `/ws/agent` when `avatar_listen` or `avatar_converse` is called.
+            elif str(msg.get("adapter") or "") == "mcp-agent" and not self._uses_explicit_listening:
+                self._listening_entity = str(msg.get("entity") or "")
+                self._listening_until = max(self._listening_until, time.monotonic() + 125.0)
+                self._schedule_implicit_expiry(self._ws)
+            return
+        if mtype == "agent.listening":
+            self._uses_explicit_listening = True
+            if bool(msg.get("active")):
+                dur = max(1.0, min(180.0, float(msg.get("timeout_sec") or 60.0)))
+                self._listening_explicit = True
+                self._listening_entity = str(msg.get("entity") or "")
+                self._listening_until = time.monotonic() + dur + 5.0
+            else:
+                self._listening_until = 0.0
+                self._listening_explicit = False
+                self._listening_entity = ""
+            return
+        if mtype == "assistant.approval_request":
+            req_id = str(msg.get("request_id") or "")
+            if req_id and self._ws is not None and not self._ws.closed:
+                asyncio.create_task(self._handle_ws_approval_request(req_id, msg))
             return
         target_q = self._turn_queues.get(turn_id)
         if target_q is None and self._turn_queues:
@@ -1696,14 +2047,53 @@ class AgentWSAdapter(BotAdapter):
             target_q.put_nowait(BotEvent(kind="text_delta", text=str(msg.get("text") or ""), tone=str(msg.get("tone") or "")))
         elif mtype == "assistant.direct":
             target_q.put_nowait(BotEvent(kind="direct", mood=str(msg.get("mood") or ""), gesture=str(msg.get("gesture") or "")))
+        elif mtype == "assistant.action":
+            act = msg.get("action") if isinstance(msg.get("action"), dict) else {}
+            target_q.put_nowait(BotEvent(kind="action", meta=dict(act)))
         elif mtype == "assistant.overlay":
             target_q.put_nowait(BotEvent(kind="overlay", image_b64=str(msg.get("image_b64") or ""), caption=str(msg.get("caption") or "")))
         elif mtype == "assistant.clear_overlay":
             target_q.put_nowait(BotEvent(kind="clear_overlay"))
         elif mtype == "assistant.turn_end":
-            target_q.put_nowait(BotEvent(kind="turn_end"))
+            if target_q is not None:
+                target_q.put_nowait(BotEvent(kind="turn_end"))
+            return
         elif mtype == "assistant.error":
             target_q.put_nowait(BotEvent(kind="error", error=str(msg.get("error") or "agent_error")))
+
+    async def _handle_ws_approval_request(self, req_id: str, msg: dict[str, Any]) -> None:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return
+        allowed = True
+        reason = "auto_allowed"
+        if self.approval_handler is not None:
+            try:
+                res = self.approval_handler(
+                    str(msg.get("tool_name") or "tool"),
+                    msg.get("arguments") if isinstance(msg.get("arguments"), dict) else {},
+                    str(msg.get("source") or "cowork"),
+                )
+                if asyncio.iscoroutine(res):
+                    res = await res
+                if isinstance(res, tuple):
+                    allowed, reason = bool(res[0]), str(res[1] or "")
+                else:
+                    allowed = bool(res)
+            except Exception as exc:
+                allowed, reason = False, str(exc)
+        try:
+            if not ws.closed:
+                await ws.send_json(
+                    {
+                        "type": "user.approval_response",
+                        "request_id": req_id,
+                        "allowed": allowed,
+                        "reason": reason,
+                    }
+                )
+        except Exception:
+            pass
 
     async def notify_barge_in(self) -> None:
         if self.connected:
@@ -1854,15 +2244,18 @@ def create_adapter_from_config(cfg: dict[str, Any], *, engine_url: str = "http:/
             system_prompt=sys_prompt,
             max_tokens=int(cfg.get("max_tokens", 320)),
         )
-    if kind in ("claude-code", "claude_code"):
+    if kind in ("claude-code", "claude_code", "cowork", "coworker", "claude-cowork", "claude_cowork"):
         extra = cfg.get("extra_args")
         if isinstance(extra, str):
             extra = shlex.split(extra)
+        is_cowork = kind in ("cowork", "coworker", "claude-cowork", "claude_cowork")
         return ClaudeCodeAdapter(
             binary=str(cfg.get("binary") or "claude"),
             cwd=cfg.get("cwd") or None,
             extra_args=list(extra or []),
             system_prompt=sys_prompt,
+            cowork_mode=is_cowork,
+            permission_prompt_stdio=is_cowork,
         )
     if kind in ("antigravity", "agy", "google-antigravity", "google_antigravity"):
         extra = cfg.get("extra_args")

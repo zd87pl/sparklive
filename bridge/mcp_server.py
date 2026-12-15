@@ -453,28 +453,57 @@ class _AgentWSSession:
             self._connected_entity = entity
             self._reader_task = asyncio.create_task(self._read_loop(ws))
 
+    async def _set_listening_async(
+        self,
+        *,
+        active: bool,
+        entity: str = "",
+        timeout_sec: float = 0.0,
+    ) -> None:
+        ws = self._ws
+        if ws is None or ws.closed:
+            return
+        payload: dict[str, Any] = {"type": "agent.listening", "active": bool(active)}
+        if entity:
+            payload["entity"] = entity
+        if active and timeout_sec > 0:
+            payload["timeout_sec"] = round(float(timeout_sec), 2)
+        try:
+            await ws.send_json(payload)
+        except Exception:
+            pass
+
     async def _wait_for_turn_async(self, base_url: str, entity: str, timeout_sec: float) -> dict[str, Any]:
         await self._ensure_connected_async(base_url, entity)
         assert self._turn_queue is not None
         deadline = time.monotonic() + timeout_sec
-        while True:
-            now = time.monotonic()
-            remaining = deadline - now
-            if remaining <= 0:
-                return {"timed_out": True}
-            try:
-                item = await asyncio.wait_for(self._turn_queue.get(), timeout=min(0.25, remaining))
-            except asyncio.TimeoutError:
-                if self._ws is None or self._ws.closed:
-                    if time.monotonic() < deadline:
-                        await self._ensure_connected_async(base_url, entity)
-                continue
-            # Drop stale turns queued long before the current listen window
-            if (time.monotonic() - float(item.get("_received_at") or now)) > 45.0:
-                continue
-            tid = str(item.get("turn_id") or "")
-            self._pending_turn_id = tid
-            return item
+        await self._set_listening_async(active=True, entity=entity, timeout_sec=timeout_sec)
+        try:
+            while True:
+                now = time.monotonic()
+                remaining = deadline - now
+                if remaining <= 0:
+                    return {"timed_out": True}
+                try:
+                    item = await asyncio.wait_for(self._turn_queue.get(), timeout=min(0.25, remaining))
+                except asyncio.TimeoutError:
+                    if self._ws is None or self._ws.closed:
+                        if time.monotonic() < deadline:
+                            await self._ensure_connected_async(base_url, entity)
+                            await self._set_listening_async(
+                                active=True,
+                                entity=entity,
+                                timeout_sec=max(1.0, deadline - time.monotonic()),
+                            )
+                    continue
+                # Drop stale turns queued long before the current listen window
+                if (time.monotonic() - float(item.get("_received_at") or now)) > 45.0:
+                    continue
+                tid = str(item.get("turn_id") or "")
+                self._pending_turn_id = tid
+                return item
+        finally:
+            await self._set_listening_async(active=False, entity=entity)
 
     async def _reply_if_pending_async(
         self,
@@ -495,6 +524,21 @@ class _AgentWSSession:
         if tid == self._pending_turn_id:
             self._pending_turn_id = ""
         try:
+            await self._ws.send_json(
+                {
+                    "type": "assistant.action",
+                    "turn_id": tid,
+                    "action": {
+                        "tool_name": "avatar_converse",
+                        "source": "cowork",
+                        "risk": "read",
+                        "headline": "Cowork · Live reply",
+                        "status": "ok",
+                        "summary": text[:96],
+                        "detail": text,
+                    },
+                }
+            )
             if mood or gesture:
                 direct_msg: dict[str, Any] = {"type": "assistant.direct", "turn_id": tid}
                 if mood:
@@ -675,7 +719,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "include_camera": {
                     "type": "boolean",
-                    "description": "If true (default), include the caller's webcam JPEG snapshot as an MCP image content block when present.",
+                    "description": "If true (default), include the caller's live screen-share or webcam JPEG snapshot as an MCP image content block when present.",
                 },
                 "entity": {"type": "string", "description": "Optional avatar slug context."},
             },
@@ -714,7 +758,7 @@ TOOLS: list[dict[str, Any]] = [
                 },
                 "include_camera": {
                     "type": "boolean",
-                    "description": "If true (default), attach the caller's webcam JPEG snapshot as an MCP image block when available.",
+                    "description": "If true (default), attach the caller's live screen-share or webcam JPEG snapshot as an MCP image block when available.",
                 },
                 "turn_id": {
                     "type": "string",
@@ -783,7 +827,9 @@ def _speak_via_http(
         plan = _director.plan_segment(seg, explicit_tone=tone, previous=plan)
         if not plan.text:
             continue
-        _http_json("POST", "/v1/live/speak", plan.to_speak_payload(eff_entity, queue=(sent > 0)))
+        speak_payload = plan.to_speak_payload(eff_entity, queue=(sent > 0))
+        speak_payload["source"] = "mcp"
+        _http_json("POST", "/v1/live/speak", speak_payload)
         sent += 1
     return {"ok": True, "entity": eff_entity, "segments": sent}
 
@@ -1084,6 +1130,7 @@ def _execute_tool(name: str, args: dict[str, Any]) -> tuple[dict[str, Any], list
                     "image_b64": b64,
                     "caption": str(args.get("caption") or ""),
                     "duration_sec": float(args.get("duration_sec") or 0.0),
+                    "source": "mcp",
                 },
                 timeout=10.0,
             ),

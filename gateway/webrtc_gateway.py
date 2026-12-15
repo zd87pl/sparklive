@@ -25,12 +25,14 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 import fractions
 import hashlib
+import logging
 import mimetypes
 import re
 import io
 import json
 import os
 from pathlib import Path
+import signal
 import socket
 import ssl
 import struct
@@ -75,6 +77,105 @@ FIRST_BATCH_FRAMES = 3  # Encode & push first 3 frames (~6 ms) before the remain
 WS_CLIENT_QUEUE_MAX = 48  # 1.92 s per-client write buffer; slow/backgrounded clients never stall broadcast clock
 WS_SEND_TIMEOUT_SECS = 12.0
 UNREACHABLE_PREFIXES = ("10.100.", "172.17.", "172.18.", "172.19.")
+
+
+class _ResilientStdStream:
+    """Wraps stdout/stderr so a closed or revoked controlling PTY (`EIO`/`EPIPE`/`ENXIO`)
+    switches cleanly to an append log file (or `/dev/null`) instead of crashing HTTP/WebRTC handlers."""
+
+    def __init__(self, stream, fallback_path: Path | None = None, std_fd: int | None = None):
+        self._stream = stream
+        self._fallback_path = fallback_path
+        self._std_fd = std_fd
+        self._switched = False
+
+    def _activate_fallback(self) -> None:
+        if self._switched:
+            return
+        self._switched = True
+        orig_fd: int | None = None
+        if self._std_fd in (1, 2):
+            try:
+                if self._stream.fileno() == self._std_fd:
+                    orig_fd = self._std_fd
+            except Exception:
+                orig_fd = self._std_fd
+        fallback_fh = None
+        if self._fallback_path is not None:
+            try:
+                self._fallback_path.parent.mkdir(parents=True, exist_ok=True)
+                fallback_fh = open(self._fallback_path, "a", encoding="utf-8", buffering=1)
+            except OSError:
+                fallback_fh = None
+        if fallback_fh is None:
+            fallback_fh = open(os.devnull, "a", encoding="utf-8")
+        if orig_fd is not None:
+            try:
+                os.dup2(fallback_fh.fileno(), orig_fd)
+            except OSError:
+                pass
+        self._stream = fallback_fh
+
+    def write(self, data: str) -> int:
+        try:
+            return self._stream.write(data)
+        except OSError:
+            self._activate_fallback()
+            try:
+                return self._stream.write(data)
+            except OSError:
+                return len(data)
+
+    def writelines(self, lines) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except OSError:
+            self._activate_fallback()
+            try:
+                self._stream.flush()
+            except OSError:
+                pass
+
+    def __getattr__(self, name: str):
+        return getattr(self._stream, name)
+
+
+def install_resilient_stdio(fallback_log_path: Path | None = None) -> None:
+    """Protect `sys.stdout` and `sys.stderr` from revoked PTY (`EIO`), broken pipe (`EPIPE`), and `SIGHUP`."""
+    if hasattr(signal, "SIGHUP"):
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        except Exception:
+            pass
+    orig_out, orig_err = sys.stdout, sys.stderr
+    if orig_out is not None and not isinstance(orig_out, _ResilientStdStream):
+        sys.stdout = _ResilientStdStream(orig_out, fallback_path=fallback_log_path, std_fd=1)
+    if orig_err is not None and not isinstance(orig_err, _ResilientStdStream):
+        sys.stderr = _ResilientStdStream(orig_err, fallback_path=fallback_log_path, std_fd=2)
+    try:
+        loggers = [logging.getLogger()] + [
+            lg for lg in logging.Logger.manager.loggerDict.values() if isinstance(lg, logging.Logger)
+        ]
+        for lg in loggers:
+            for h in getattr(lg, "handlers", ()):
+                if isinstance(h, logging.StreamHandler):
+                    if h.stream is orig_out:
+                        h.stream = sys.stdout
+                    elif h.stream is orig_err:
+                        h.stream = sys.stderr
+    except Exception:
+        pass
+
+
+def _safe_print(msg: str) -> None:
+    try:
+        print(msg, flush=True)
+    except OSError:
+        pass
 
 
 @dataclass(slots=True)
@@ -362,6 +463,7 @@ def prepare_frame_slice(
 def filter_answer_sdp(sdp: str) -> str:
     """Drop unreachable RoCE/Docker ICE candidates so browsers hit Tailscale/LAN first."""
     lines = sdp.splitlines()
+    has_bundle = any(ln.startswith("a=group:BUNDLE ") for ln in lines)
     kept_ipv4: list[tuple[str, str]] = []
     for line in lines:
         if line.startswith("a=candidate:"):
@@ -376,22 +478,50 @@ def filter_answer_sdp(sdp: str) -> str:
     if primary is None:
         primary = next((p for p in kept_ipv4 if p[0].startswith("192.168.")), kept_ipv4[0])
     pri_ip, pri_port = primary
-    out: list[str] = []
+
+    # Split into session header + per-media sections so non-BUNDLE sections keep their own
+    # socket port unless that section's default c= address was on an unreachable interface.
+    sections: list[list[str]] = [[]]
     for line in lines:
-        if line.startswith("a=candidate:"):
-            parts = line.split()
-            if len(parts) >= 6 and parts[4].startswith(UNREACHABLE_PREFIXES):
-                continue
-        elif line.startswith("c=IN IP4 "):
-            ip = line.split()[-1]
-            if ip.startswith(UNREACHABLE_PREFIXES):
-                line = f"c=IN IP4 {pri_ip}"
-        elif line.startswith(("m=video ", "m=audio ", "m=application ")):
-            parts = line.split()
-            if len(parts) >= 3 and parts[1].isdigit():
-                parts[1] = pri_port
-                line = " ".join(parts)
-        out.append(line)
+        if line.startswith("m="):
+            sections.append([line])
+        else:
+            sections[-1].append(line)
+
+    out: list[str] = []
+    for idx, sec in enumerate(sections):
+        if idx == 0:
+            for line in sec:
+                if line.startswith("c=IN IP4 ") and line.split()[-1].startswith(UNREACHABLE_PREFIXES):
+                    line = f"c=IN IP4 {pri_ip}"
+                out.append(line)
+            continue
+        sec_had_unreachable_c = any(
+            ln.startswith("c=IN IP4 ") and ln.split()[-1].startswith(UNREACHABLE_PREFIXES) for ln in sec
+        )
+        sec_port = pri_port
+        if not has_bundle and sec_had_unreachable_c:
+            for ln in sec:
+                if ln.startswith("a=candidate:"):
+                    cparts = ln.split()
+                    if len(cparts) >= 6 and ":" not in cparts[4] and not cparts[4].startswith(UNREACHABLE_PREFIXES):
+                        sec_port = cparts[5]
+                        break
+        for line in sec:
+            if line.startswith("a=candidate:"):
+                parts = line.split()
+                if len(parts) >= 6 and parts[4].startswith(UNREACHABLE_PREFIXES):
+                    continue
+            elif line.startswith("c=IN IP4 "):
+                ip = line.split()[-1]
+                if ip.startswith(UNREACHABLE_PREFIXES):
+                    line = f"c=IN IP4 {pri_ip}"
+            elif line.startswith(("m=video ", "m=audio ", "m=application ")):
+                parts = line.split()
+                if len(parts) >= 3 and parts[1].isdigit() and parts[1] != "0" and (has_bundle or sec_had_unreachable_c):
+                    parts[1] = pri_port if has_bundle else sec_port
+                    line = " ".join(parts)
+            out.append(line)
     return "\r\n".join(out) + "\r\n"
 
 
@@ -661,7 +791,7 @@ class GlitterMediaHub:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
-            print(f"[WS] writer closed client ({type(exc).__name__}: {exc})", flush=True)
+            _safe_print(f"[WS] writer closed client ({type(exc).__name__}: {exc})")
             try:
                 await client.ws.close()
             except Exception:
@@ -1414,7 +1544,7 @@ class GlitterMediaHub:
                     tail_task.cancel()
                 raise
             except Exception as exc:
-                print(f"[Gateway] pull error: {exc}", flush=True)
+                _safe_print(f"[Gateway] pull error: {exc}")
                 await asyncio.sleep(0.20)
 
     async def _telemetry_loop(self):
@@ -1668,11 +1798,11 @@ async def serve(app: web.Application, host: str, port: int, https_port: int, tls
             try:
                 await web.TCPSite(runner, host, https_port, ssl_context=https_context(tls_dir)).start()
                 app[HTTPS_KEY]["port"] = https_port
-                print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})", flush=True)
+                _safe_print(f"[gateway] https://{host}:{https_port} (certificate in {tls_dir})")
             except Exception as exc:
-                print(f"[gateway] no HTTPS on port {https_port}: {exc}", flush=True)
+                _safe_print(f"[gateway] no HTTPS on port {https_port}: {exc}")
         await web.TCPSite(runner, host, port).start()
-        print(f"[gateway] http://{host}:{port}", flush=True)
+        _safe_print(f"[gateway] http://{host}:{port}")
         await asyncio.Event().wait()
     finally:
         await runner.cleanup()
@@ -1726,14 +1856,30 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
     async def offer(req):
         if not ENABLE_WEBRTC:
             return web.json_response({"ok": False, "error": "WebRTC disabled; use /ws/stream"}, status=503)
-        params = await req.json()
+        try:
+            params = await req.json()
+        except Exception:
+            return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+        if not isinstance(params, dict):
+            return web.json_response({"ok": False, "error": "offer payload must be a JSON object"}, status=400)
+        raw_sdp = params.get("sdp")
+        raw_type = params.get("type") or "offer"
+        if not isinstance(raw_sdp, str) or not raw_sdp.strip() or "m=" not in raw_sdp:
+            return web.json_response({"ok": False, "error": "valid SDP offer is required"}, status=400)
+        if raw_type != "offer":
+            return web.json_response({"ok": False, "error": "SDP type must be 'offer'"}, status=400)
+
+        sdp_lines = [ln.strip() for ln in raw_sdp.splitlines()]
+        offer_has_video = any(ln.startswith("m=video ") and not ln.startswith("m=video 0 ") for ln in sdp_lines)
+        offer_has_audio = any(ln.startswith("m=audio ") and not ln.startswith("m=audio 0 ") for ln in sdp_lines)
+
         hub._peer_seq += 1
         pid = hub._peer_seq
         t0 = time.monotonic()
         pc = RTCPeerConnection(configuration=RTCConfiguration(iceServers=[]))
         hub.pcs.add(pc)
-        v_track = GlitterVideoTrack(hub)
-        a_track = GlitterAudioTrack(hub)
+        v_track = GlitterVideoTrack(hub) if offer_has_video else None
+        a_track = GlitterAudioTrack(hub) if offer_has_audio else None
         closed = False
 
         async def cleanup(reason: str):
@@ -1741,14 +1887,16 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             if closed:
                 return
             closed = True
-            v_track.stop()
-            a_track.stop()
+            if v_track is not None:
+                v_track.stop()
+            if a_track is not None:
+                a_track.stop()
             hub.pcs.discard(pc)
             try:
                 await pc.close()
             except Exception:
                 pass
-            print(f"[WebRTC #{pid}] closed ({reason}); active_peers={len(hub.pcs)}", flush=True)
+            _safe_print(f"[WebRTC #{pid}] closed ({reason}); active_peers={len(hub.pcs)}")
 
         @pc.on("datachannel")
         def on_dc(dc):
@@ -1805,23 +1953,34 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             if pc.iceConnectionState in ("failed", "closed"):
                 await cleanup(f"ice={pc.iceConnectionState}")
 
-        pc.addTrack(v_track)
-        pc.addTrack(a_track)
         try:
-            v_caps = get_capabilities("video").codecs
-            h264_first = [c for c in v_caps if c.mimeType == "video/H264"] + [
-                c for c in v_caps if c.mimeType != "video/H264"
-            ]
-            for tr in pc.getTransceivers():
-                if tr.kind == "video" and h264_first:
-                    tr.setCodecPreferences(h264_first)
-        except Exception:
-            pass
-        await pc.setRemoteDescription(RTCSessionDescription(sdp=params["sdp"], type=params["type"]))
-        ans = await pc.createAnswer()
-        await pc.setLocalDescription(ans)
-        clean_sdp = filter_answer_sdp(pc.localDescription.sdp)
-        print(f"[WebRTC #{pid}] answered in {(time.monotonic()-t0)*1000:.1f} ms", flush=True)
+            if v_track is not None:
+                pc.addTrack(v_track)
+            if a_track is not None:
+                pc.addTrack(a_track)
+            if v_track is not None:
+                try:
+                    v_caps = get_capabilities("video").codecs
+                    h264_first = [c for c in v_caps if c.mimeType == "video/H264"] + [
+                        c for c in v_caps if c.mimeType != "video/H264"
+                    ]
+                    for tr in pc.getTransceivers():
+                        if tr.kind == "video" and h264_first:
+                            tr.setCodecPreferences(h264_first)
+                except Exception:
+                    pass
+            await pc.setRemoteDescription(RTCSessionDescription(sdp=raw_sdp, type=raw_type))
+            ans = await pc.createAnswer()
+            await pc.setLocalDescription(ans)
+            clean_sdp = filter_answer_sdp(pc.localDescription.sdp)
+        except ValueError as exc:
+            await cleanup("bad_sdp")
+            return web.json_response({"ok": False, "error": f"invalid_sdp: {exc}"}, status=400)
+        except Exception as exc:
+            await cleanup("offer_error")
+            return web.json_response({"ok": False, "error": f"webrtc_offer_failed: {exc}"}, status=500)
+
+        _safe_print(f"[WebRTC #{pid}] answered in {(time.monotonic()-t0)*1000:.1f} ms")
         return web.json_response({"sdp": clean_sdp, "type": pc.localDescription.type})
 
     async def restore_avatar(app_ref: web.Application, slug: str) -> dict | None:
@@ -1873,9 +2032,8 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             except Exception:
                 pass
         client = hub.register_ws_client(ws, pcm_rate=rate, paired=paired)
-        print(
-            f"[WS] viewer connected from {req.remote} (rate={rate}, paired={paired}, entity={req_entity or 'current'}); ws_viewers={len(hub.ws_clients)}",
-            flush=True,
+        _safe_print(
+            f"[WS] viewer connected from {req.remote} (rate={rate}, paired={paired}, entity={req_entity or 'current'}); ws_viewers={len(hub.ws_clients)}"
         )
         try:
             if not req_entity and hub.last_jpeg:
@@ -1904,15 +2062,80 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                     break
         finally:
             hub.unregister_ws_client(ws)
-            print(
-                f"[WS] viewer closed (code={ws.close_code}, err={ws.exception()}); ws_viewers={len(hub.ws_clients)}",
-                flush=True,
+            _safe_print(
+                f"[WS] viewer closed (code={ws.close_code}, err={ws.exception()}); ws_viewers={len(hub.ws_clients)}"
             )
         return ws
+
+    ext_speak_parts: list[str] = []
+    ext_speak_action_id: str = ""
+    ext_speak_end_task: asyncio.Task | None = None
+
+    def cancel_ext_speak_end() -> None:
+        nonlocal ext_speak_end_task
+        if ext_speak_end_task is not None and not ext_speak_end_task.done():
+            ext_speak_end_task.cancel()
+        ext_speak_end_task = None
+
+    async def note_external_speak_segment(br_ref, sp_txt: str, *, is_queued: bool, source: str) -> None:
+        nonlocal ext_speak_action_id, ext_speak_end_task
+        from bridge.embodiment import strip_html_tags
+
+        sp_txt = strip_html_tags(sp_txt, preserve_cues=False).strip()
+        if not sp_txt:
+            return
+        cancel_ext_speak_end()
+        is_mcp_call = source == "mcp" or (
+            getattr(br_ref, "agent_ws", None) is not None
+            and br_ref.agent_ws.connected
+            and str(br_ref.agent_ws.agent_info.get("adapter") or "") == "mcp-agent"
+        )
+        if not is_queued or not ext_speak_parts:
+            ext_speak_parts.clear()
+            ext_speak_parts.append(sp_txt)
+            ext_speak_action_id = f"ext_{os.urandom(5).hex()}" if is_mcp_call else ""
+            await br_ref.broadcast({"type": "assistant.text_delta", "text": sp_txt})
+        else:
+            ext_speak_parts.append(sp_txt)
+            if is_mcp_call and not ext_speak_action_id:
+                ext_speak_action_id = f"ext_{os.urandom(5).hex()}"
+            await br_ref.broadcast({"type": "assistant.text_delta", "text": f" {sp_txt}"})
+
+        full_txt = " ".join(ext_speak_parts)
+        seg_count = len(ext_speak_parts)
+        if ext_speak_action_id and getattr(br_ref, "copilot", None) is not None:
+            await br_ref.copilot.record_external_action(
+                {
+                    "id": ext_speak_action_id,
+                    "tool_name": "avatar_speak",
+                    "source": "cowork",
+                    "risk": "read",
+                    "headline": "Cowork · Speaking on stage",
+                    "status": "ok",
+                    "summary": full_txt[:96],
+                    "detail": full_txt,
+                }
+            )
+
+        async def _emit_turn_end(expected_txt: str, expected_segs: int) -> None:
+            try:
+                await asyncio.sleep(0.45)
+                await br_ref.broadcast(
+                    {
+                        "type": "assistant.turn_end",
+                        "text": expected_txt,
+                        "segments": expected_segs,
+                    }
+                )
+            except asyncio.CancelledError:
+                pass
+
+        ext_speak_end_task = asyncio.create_task(_emit_turn_end(full_txt, seg_count))
 
     async def proxy_post(req: web.Request, target_path: str):
         body = await req.read()
         if target_path == "/v1/live/barge_in":
+            cancel_ext_speak_end()
             hub.silence_audio_queues()
             if not hub.has_active_viewers():
                 body = b'{"standby":true}'
@@ -1928,7 +2151,32 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             hv = req.headers.get(hk)
             if hv:
                 fwd_headers[hk] = hv
-        is_speech_onset_post = target_path in ("/v1/live/speak", "/v1/live/play_pcm", "/v1/live/preset", "/v1/presence/turn")
+        sp_req_parsed: dict | None = None
+        is_queued_speak = False
+        if target_path == "/v1/live/speak" and body:
+            try:
+                maybe_sp = json.loads(body.decode("utf-8"))
+                if isinstance(maybe_sp, dict):
+                    sp_req_parsed = maybe_sp
+                    if isinstance(maybe_sp.get("text"), str) and "<" in maybe_sp["text"]:
+                        from bridge.embodiment import strip_html_tags
+
+                        orig_txt = maybe_sp["text"]
+                        cleaned_txt = strip_html_tags(orig_txt, preserve_cues=True).strip()
+                        if orig_txt.strip() and not cleaned_txt:
+                            return web.json_response({"ok": True, "duration_ms": 0.0, "backend": "empty"})
+                        if cleaned_txt != orig_txt:
+                            maybe_sp["text"] = cleaned_txt
+                            body = json.dumps(maybe_sp).encode("utf-8")
+                    is_queued_speak = bool(maybe_sp.get("queue"))
+                    if is_queued_speak:
+                        cancel_ext_speak_end()
+            except Exception:
+                sp_req_parsed = None
+        is_speech_onset_post = (
+            target_path in ("/v1/live/speak", "/v1/live/play_pcm", "/v1/live/preset", "/v1/presence/turn")
+            and not is_queued_speak
+        )
         prefill_marked = hub.begin_speech_prefill() if is_speech_onset_post else False
         try:
             async with hub._http.post(
@@ -2014,9 +2262,42 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                             live_world=live_world_flag,
                             engine_scene_gen=resp_scene_gen,
                         )
-                elif is_speech_onset_post and r.status == 200:
-                    prefill_marked = False
-                    hub.trim_idle_for_speech_onset()
+                    if target_path == "/v1/live/perform":
+                        try:
+                            perf_req = json.loads(body.decode("utf-8")) if body else {}
+                            if perf_req.get("source") == "mcp":
+                                br_ref = req.app.get(voice_bridge_key) if voice_bridge_key is not None else None
+                                gest_lbl = str(perf_req.get("gesture") or perf_req.get("clip") or perf_req.get("mood") or "motion")
+                                if br_ref is not None and getattr(br_ref, "copilot", None) is not None:
+                                    await br_ref.copilot.record_external_action(
+                                        {
+                                            "tool_name": "avatar_perform",
+                                            "source": "cowork",
+                                            "risk": "read",
+                                            "headline": f"Cowork · Perform {gest_lbl}",
+                                            "status": "ok",
+                                            "summary": f"Stage motion: {gest_lbl}",
+                                        }
+                                    )
+                        except Exception:
+                            pass
+                elif (is_speech_onset_post or target_path == "/v1/live/speak") and r.status == 200:
+                    if is_speech_onset_post:
+                        prefill_marked = False
+                        hub.trim_idle_for_speech_onset()
+                    if target_path == "/v1/live/speak" and sp_req_parsed is not None:
+                        try:
+                            sp_txt = str(sp_req_parsed.get("text") or "").strip()
+                            br_ref = req.app.get(voice_bridge_key) if voice_bridge_key is not None else None
+                            if sp_txt and br_ref is not None:
+                                await note_external_speak_segment(
+                                    br_ref,
+                                    sp_txt,
+                                    is_queued=is_queued_speak,
+                                    source=str(sp_req_parsed.get("source") or ""),
+                                )
+                        except Exception:
+                            pass
                 resp = web.Response(status=status, body=raw, content_type=r.content_type)
                 for k in (
                     "x-sparklive-ms-per-frame",
@@ -2044,13 +2325,15 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         fade_ms = 450
         duration_sec = 0.0
         fit = "contain"
+        ov_source = ""
         if "application/json" in ctype:
             try:
                 body = await req.json()
             except Exception:
                 return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
+            ov_source = str(body.get("source") or "").strip()
             if str(body.get("video_b64") or "").strip():
-                return await _apply_video_overlay_json(body)
+                return await _apply_video_overlay_json(body, req.app)
             b64 = str(body.get("image_b64") or "").strip()
             if not b64:
                 return web.json_response({"ok": False, "error": "image_b64 or video_b64 is required"}, status=400)
@@ -2078,9 +2361,25 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         except Exception as exc:
             return web.json_response({"ok": False, "error": f"invalid_image: {exc}"}, status=400)
         hub.set_overlay(rgb, jpg, caption=caption, fade_ms=fade_ms, duration_sec=duration_sec)
+        if ov_source == "mcp":
+            br_ref = req.app.get(voice_bridge_key) if voice_bridge_key is not None else None
+            if br_ref is not None and getattr(br_ref, "copilot", None) is not None:
+                try:
+                    await br_ref.copilot.record_external_action(
+                        {
+                            "tool_name": "avatar_overlay",
+                            "source": "cowork",
+                            "risk": "read",
+                            "headline": "Cowork · Stage visual overlay",
+                            "status": "ok",
+                            "summary": caption[:96] or "Projected visual onto live stage",
+                        }
+                    )
+                except Exception:
+                    pass
         return web.json_response({"ok": True, "overlay": hub.overlay_status(), "fade_ms": fade_ms, "duration_sec": duration_sec, "fit": fit})
 
-    async def _apply_video_overlay_json(body: dict) -> web.Response:
+    async def _apply_video_overlay_json(body: dict, app_ref: web.Application | None = None) -> web.Response:
         b64 = str(body.get("video_b64") or "").strip()
         if not b64:
             return web.json_response({"ok": False, "error": "video_b64 is required"}, status=400)
@@ -2096,7 +2395,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         fit = "contain" if str(body.get("fit") or "cover").lower() == "contain" else "cover"
         loop_vid = bool(body.get("loop", False))
         include_audio = bool(body.get("audio", True))
-        return await _decode_and_set_video_overlay(
+        resp = await _decode_and_set_video_overlay(
             raw_bytes,
             caption=caption,
             fade_ms=fade_ms,
@@ -2105,6 +2404,23 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             loop_vid=loop_vid,
             include_audio=include_audio,
         )
+        if resp.status == 200 and str(body.get("source") or "").strip() == "mcp" and app_ref is not None:
+            br_ref = app_ref.get(voice_bridge_key) if voice_bridge_key is not None else None
+            if br_ref is not None and getattr(br_ref, "copilot", None) is not None:
+                try:
+                    await br_ref.copilot.record_external_action(
+                        {
+                            "tool_name": "avatar_overlay",
+                            "source": "cowork",
+                            "risk": "read",
+                            "headline": "Cowork · Stage video overlay",
+                            "status": "ok",
+                            "summary": caption[:96] or "Projected video onto live stage",
+                        }
+                    )
+                except Exception:
+                    pass
+        return resp
 
     async def _decode_and_set_video_overlay(
         raw_bytes: bytes,
@@ -2154,7 +2470,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
                 body = await req.json()
             except Exception:
                 return web.json_response({"ok": False, "error": "invalid_json"}, status=400)
-            return await _apply_video_overlay_json(body)
+            return await _apply_video_overlay_json(body, req.app)
         raw_bytes = await req.read()
         if not raw_bytes:
             return web.json_response({"ok": False, "error": "empty video body"}, status=400)
@@ -2520,7 +2836,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
             is_live_active=hub.has_active_viewers,
         )
     except Exception as exc:
-        print(f"[gateway] studio routes skipped: {exc}", flush=True)
+        _safe_print(f"[gateway] studio routes skipped: {exc}")
     try:
         from bridge.call_session import VOICE_BRIDGE_KEY, mount_bridge_routes
 
@@ -2550,7 +2866,7 @@ def create_app(engine_url: str, web_root: Path) -> web.Application:
         if motion_manager_key is not None and motion_manager_key in app:
             bridge.motions_for = app[motion_manager_key].inspect_entity_motions
     except Exception as exc:
-        print(f"[gateway] bridge routes skipped: {exc}", flush=True)
+        _safe_print(f"[gateway] bridge routes skipped: {exc}")
 
     return app
 
@@ -2576,7 +2892,9 @@ def main():
         help="Also serve HTTPS here, so browsers on other computers allow the microphone (0: off)",
     )
     args = ap.parse_args()
-    tls_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (Path(__file__).resolve().parent.parent / "state")) / "tls"
+    state_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (Path(__file__).resolve().parent.parent / "state"))
+    install_resilient_stdio(state_dir / "logs" / "gateway.log")
+    tls_dir = state_dir / "tls"
     try:
         asyncio.run(serve(create_app(args.engine_url, Path(args.web_root)), args.host, args.port, args.https_port, tls_dir))
     except (web.GracefulExit, KeyboardInterrupt):

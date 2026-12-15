@@ -495,6 +495,11 @@ class SparkLiveCliIntegrationTests(unittest.TestCase):
         self.assertEqual(gem_args.bot, "gemini")
         self.assertTrue(gem_args.live_search)
 
+        cw_args = parser.parse_args(["attach", "cowork"])
+        self.assertEqual(cw_args.bot, "cowork")
+        cwr_args = parser.parse_args(["attach", "coworker"])
+        self.assertEqual(cwr_args.bot, "coworker")
+
     def test_cmd_attach_forwards_live_search_and_formats_value_error_cleanly(self) -> None:
         captured: dict[str, Any] = {}
 
@@ -632,6 +637,166 @@ class SparkLiveCliIntegrationTests(unittest.TestCase):
             check=False,
         )
         self.assertEqual(proc.returncode, 0, proc.stderr)
+
+    def test_cowork_attach_adapter_defaults_and_permission_gate_roundtrip(self) -> None:
+        from bridge.attach import _build_local_adapter, _default_agent_name
+        from bridge.copilot import CopilotRuntime
+        from bridge.memory import MemoryStore
+
+        self.assertEqual(_default_agent_name("cowork"), "Claude Cowork")
+        self.assertEqual(_default_agent_name("coworker"), "Claude Cowork")
+        ad = _build_local_adapter("cowork", binary="/tmp/custom-claude")
+        self.assertTrue(getattr(ad, "cowork_mode", False))
+        self.assertTrue(getattr(ad, "permission_prompt_stdio", False))
+        self.assertEqual(getattr(ad, "binary", ""), "/tmp/custom-claude")
+
+        async def _verify_gate() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                st = Path(tmp)
+                mem = MemoryStore(st, workspace_dir=REPO_ROOT)
+                try:
+                    cp = CopilotRuntime(state_dir=st, memory=mem, default_workspace=REPO_ROOT)
+                    cp.update_config({"enabled": True, "permission_mode": "supervised"})
+                    # Read-only tool auto-allows in supervised mode
+                    ok_read, _ = await cp.request_external_approval("Read", {"file_path": "README.md"}, source="cowork")
+                    self.assertTrue(ok_read)
+
+                    # Write tool pauses for voice/UI approval and resolves when user says "Yes, go ahead"
+                    gate_task = asyncio.create_task(
+                        cp.request_external_approval("Write", {"file_path": "notes.md"}, source="cowork")
+                    )
+                    for _ in range(30):
+                        if cp.has_pending_approval():
+                            break
+                        await asyncio.sleep(0.01)
+                    self.assertTrue(cp.has_pending_approval())
+                    matched, dec, _ = cp.try_resolve_latest_by_voice("Yes, go ahead")
+                    self.assertTrue(matched)
+                    self.assertEqual(dec, "allow_once")
+                    allowed, reason = await gate_task
+                    self.assertTrue(allowed)
+                    self.assertEqual(reason, "allow_once")
+                finally:
+                    mem.close()
+
+        asyncio.run(_verify_gate())
+
+    def test_attach_cowork_without_entity_overrides_saved_local_mind_ephemerally_and_ui_cowork_toggle_works(self) -> None:
+        """Regression test:
+        1) `./bin/sparklive attach cowork` (without `--entity`) must route turns to Cowork even when `mira` has
+           `provider: local` saved in `state/minds.json`, and disconnecting must NOT corrupt `state/minds.json`.
+        2) Toggling `cowork_enabled: True` in `CopilotRuntime` routes `VoiceCallBridge.run_turn()` directly to Cowork."""
+        from aiohttp import web
+        from aiohttp.test_utils import TestServer
+        from bridge.attach import run_attach_loop
+        from bridge.call_session import mount_bridge_routes
+        from bridge.copilot import CopilotRuntime, mount_copilot_routes
+        from bridge.memory import MemoryStore
+        from bridge.minds import MindStore, mount_mind_routes
+
+        fake_claude_code = (
+            "#!/usr/bin/env python3\n"
+            "import json, sys\n"
+            "for line in sys.stdin:\n"
+            "    msg = json.loads(line)\n"
+            "    if msg.get('type') == 'user':\n"
+            "        txt = msg['message']['content'][0]['text']\n"
+            "        reply = 'Cowork attached reply!' if 'attached' in txt else 'Cowork UI toggle reply!'\n"
+            "        sys.stdout.write(json.dumps({'type': 'assistant', 'message': {'id': 'm1', 'content': [{'type': 'text', 'text': reply}]}}) + '\\n')\n"
+            "        sys.stdout.write(json.dumps({'type': 'result', 'subtype': 'success', 'is_error': False}) + '\\n')\n"
+            "        sys.stdout.flush()\n"
+        )
+
+        async def _run() -> None:
+            with tempfile.TemporaryDirectory() as tmp:
+                st = Path(tmp)
+                fake_bin = st / "fake-claude"
+                fake_bin.write_text(fake_claude_code)
+                os.chmod(fake_bin, 0o755)
+
+                async def _eng_health(_r):
+                    return web.json_response({"ok": True, "entity": "mira", "capabilities": {"llm": True, "tts": True}})
+
+                async def _eng_ok(_r):
+                    return web.json_response({"ok": True})
+
+                async def _eng_sys1(_r):
+                    return web.json_response({"answers": {}})
+
+                async def _eng_chat(_r):
+                    return web.json_response(
+                        {"choices": [{"message": {"role": "assistant", "content": "Local Thinker hijacked!"}}]}
+                    )
+
+                eng = web.Application()
+                eng.router.add_get("/health", _eng_health)
+                eng.router.add_post("/v1/live/speak", _eng_ok)
+                eng.router.add_post("/v1/live/barge_in", _eng_ok)
+                eng.router.add_post("/v1/live/direct", _eng_ok)
+                eng.router.add_post("/v1/systemone", _eng_sys1)
+                eng.router.add_post("/v1/chat/completions", _eng_chat)
+                eng_srv = TestServer(eng)
+                await eng_srv.start_server()
+                eng_url = str(eng_srv.make_url("")).rstrip("/")
+
+                gw = web.Application()
+                br = mount_bridge_routes(gw, engine_url=eng_url)
+                minds = mount_mind_routes(gw, bridge=br, store=MindStore(st))
+                minds.put("mira", {"name": "Mira", "persona": "Warm.", "brain": {"provider": "local"}})
+                mem = MemoryStore(st, workspace_dir=REPO_ROOT)
+                cp = CopilotRuntime(state_dir=st, memory=mem, broadcast_fn=br.broadcast, default_workspace=REPO_ROOT)
+                cp.update_config({"enabled": True, "permission_mode": "supervised"})
+                mount_copilot_routes(gw, copilot=cp, bridge=br, repo_root=REPO_ROOT)
+                gw_srv = TestServer(gw)
+                await gw_srv.start_server()
+                gw_url = str(gw_srv.make_url("")).rstrip("/")
+
+                try:
+                    # Part 1: `attach cowork` with entity="" (omitted!)
+                    attach_task = asyncio.create_task(
+                        run_attach_loop(
+                            sparklive_url=gw_url,
+                            bot_kind="cowork",
+                            binary=str(fake_bin),
+                            entity="",
+                            auto_config=True,
+                        )
+                    )
+                    for _ in range(50):
+                        if br.agent_ws.connected and br.agent_ws.is_actively_listening("mira"):
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertTrue(br.agent_ws.is_actively_listening("mira"))
+
+                    res_attached = await br.run_turn(text="Hello attached coworker")
+                    self.assertEqual(res_attached["reply_text"], "Cowork attached reply!")
+                    # Saved mind on disk was NEVER overwritten to claude-code!
+                    self.assertEqual((minds.get("mira") or {})["brain"]["provider"], "local")
+
+                    attach_task.cancel()
+                    try:
+                        await attach_task
+                    except (asyncio.CancelledError, Exception):
+                        pass
+                    for _ in range(50):
+                        if not br.agent_ws.connected:
+                            break
+                        await asyncio.sleep(0.02)
+                    self.assertFalse(br.agent_ws.is_actively_listening("mira"))
+
+                    # Part 2: 1-click Web UI `cowork_enabled: True` toggle
+                    with mock.patch("bridge.adapters.resolve_claude_binary", return_value=str(fake_bin)):
+                        cp.update_config({"enabled": True, "cowork_enabled": True})
+                        res_ui = await br.run_turn(text="Hello UI coworker")
+                        self.assertEqual(res_ui["reply_text"], "Cowork UI toggle reply!")
+                        cp.update_config({"cowork_enabled": False})
+                finally:
+                    await cp.close()
+                    mem.close()
+                    await gw_srv.close()
+                    await eng_srv.close()
+
+        asyncio.run(_run())
 
 
 if __name__ == "__main__":

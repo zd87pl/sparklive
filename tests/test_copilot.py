@@ -1760,6 +1760,40 @@ class RealChromeBrowserCopilotUiTests(unittest.IsolatedAsyncioTestCase):
                         ]
                         self.assertIn("hud_stop", audit_reasons)
                         self.assertIn("double_escape", audit_reasons)
+
+                        # 4. Real Chrome test of `#bRec` 1-click HD Call Demo Recorder (canvas + Web Audio MediaRecorder)
+                        rec_check = await js_eval(
+                            """
+                            (async () => {
+                              const dl = [];
+                              const origClick = HTMLAnchorElement.prototype.click;
+                              HTMLAnchorElement.prototype.click = function() {
+                                dl.push({ download: this.download, href: this.href });
+                              };
+                              try {
+                                document.getElementById("bRec").click();
+                                await new Promise((r) => setTimeout(r, 750));
+                                const active = document.getElementById("bRec").classList.contains("rec-on");
+                                document.getElementById("bRec").click();
+                                await new Promise((r) => setTimeout(r, 350));
+                                const stopped = !document.getElementById("bRec").classList.contains("rec-on");
+                                let blobBytes = 0;
+                                if (dl[0]?.href) {
+                                  const b = await (await fetch(dl[0].href)).blob();
+                                  blobBytes = b.size;
+                                }
+                                return { active, stopped, count: dl.length, name: dl[0]?.download || "", blobBytes };
+                              } finally {
+                                HTMLAnchorElement.prototype.click = origClick;
+                              }
+                            })()
+                            """
+                        )
+                        self.assertTrue(rec_check.get("active"), f"#bRec did not enter recording state: {rec_check}")
+                        self.assertTrue(rec_check.get("stopped"), f"#bRec did not stop cleanly: {rec_check}")
+                        self.assertEqual(rec_check.get("count"), 1, f"Expected 1 downloaded recording: {rec_check}")
+                        self.assertRegex(rec_check.get("name", ""), r"^sparklive-mira-.*\.(mp4|webm)$")
+                        self.assertGreater(rec_check.get("blobBytes", 0), 4096, f"Recorded video blob too small: {rec_check}")
             finally:
                 if proc.returncode is None:
                     proc.terminate()

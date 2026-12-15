@@ -41,10 +41,12 @@ from .embodiment import (
     ENERGY_QUESTION,
     ENERGY_WHEN_ALONE,
     EmbodimentDirector,
+    StreamingHtmlTagFilter,
     StreamingSentenceSplitter,
     VISION_ATTENTION_CRITERIA,
     VISION_EMOTION_CRITERIA,
     VOICE_TONE_CRITERIA,
+    strip_html_tags,
 )
 
 
@@ -157,6 +159,7 @@ class VoiceCallBridge:
         self.engine_url = engine_url.rstrip("/")
         self.hub = hub
         self.agent_ws = AgentWSAdapter()
+        self.agent_ws.approval_handler = self._gate_external_agent_tool
         self.config: dict[str, Any] = dict(
             initial_config
             or {
@@ -197,6 +200,7 @@ class VoiceCallBridge:
         self._screen_ocr_in_flight: bool = False
         self._last_vision_scored_at: float = 0.0
         self._vision_in_flight: bool = False
+        self._mcp_turn_in_flight: bool = False
         self._turn_lock = asyncio.Lock()
         self.minds: Any = None  # bridge.minds.MindStore, set by mount_mind_routes
         self.memory_store: Any = None  # bridge.memory.MemoryStore, set by mount_memory_routes
@@ -263,6 +267,7 @@ class VoiceCallBridge:
         safe["active_adapter"] = self.adapter.name
         safe["call_clients"] = len(self.call_clients)
         safe["copilot_enabled"] = bool(self.copilot and self.copilot.enabled)
+        safe["cowork_enabled"] = bool(self.copilot and self.copilot.enabled and self.copilot.cowork_enabled)
         safe["screen_active"] = bool(self._latest_screen_b64 and (time.time() - self._latest_screen_at) <= 30.0)
         return safe
 
@@ -391,6 +396,10 @@ class VoiceCallBridge:
         if self._turn_task and not self._turn_task.done():
             self._turn_task.cancel()
         await self.adapter.notify_barge_in()
+        if self._mcp_turn_in_flight and self.agent_ws is not self.adapter and self.agent_ws.connected:
+            await self.agent_ws.notify_barge_in()
+        if self.copilot is not None:
+            await self.copilot.notify_cowork_barge_in()
         if self.hub is not None and hasattr(self.hub, "flush_media_queues"):
             self.hub.flush_media_queues()
         try:
@@ -402,7 +411,7 @@ class VoiceCallBridge:
 
     async def speak_approval_prompt(self, text: str) -> None:
         """Speak a concise permission prompt while a Co-Pilot turn pauses for human approval."""
-        clean = str(text or "").strip()
+        clean = strip_html_tags(str(text or ""), preserve_cues=True).strip()
         if not clean:
             return
         entity = await self._resolve_entity()
@@ -430,6 +439,22 @@ class VoiceCallBridge:
         if self.copilot is None:
             return set()
         return {str(p["approval_id"]) for p in self.copilot.pending_approvals_public() if p.get("approval_id")}
+
+    async def _gate_external_agent_tool(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any],
+        source: str = "cowork",
+        cancel_event: asyncio.Event | None = None,
+    ) -> tuple[bool, str]:
+        if self.copilot is not None:
+            return await self.copilot.request_external_approval(
+                tool_name,
+                arguments,
+                source=source,
+                cancel_event=cancel_event or self._cancel_event,
+            )
+        return True, "auto_allowed"
 
     async def _handle_voice_approval_utterance(
         self,
@@ -721,6 +746,32 @@ class VoiceCallBridge:
             await self._sync_mind(entity)
             await self._hear_with_local_model()
             adapter = self.adapter
+            preempted_by_mcp = False
+            if self.agent_ws.is_actively_listening(entity):
+                # An external MCP client (Claude Cowork / Claude Desktop / Antigravity) or `sparklive attach`
+                # takeover session is actively awaiting a spoken reply.
+                preempted_by_mcp = adapter is not self.agent_ws
+                self._mcp_turn_in_flight = preempted_by_mcp
+                adapter = self.agent_ws
+                self.agent_ws.consume_implicit_listen()
+            elif (
+                self.copilot is not None
+                and self.copilot.enabled
+                and self.copilot.cowork_enabled
+                and self.copilot.cowork_environment_info().get("available")
+            ):
+                adapter = self.copilot.get_cowork_adapter(
+                    str(self.config.get("system_prompt") or DEFAULT_VOICE_SYSTEM_PROMPT)
+                )
+            if (
+                adapter is not self.agent_ws
+                and hasattr(adapter, "approval_handler")
+                and getattr(adapter, "approval_handler", None) is None
+            ):
+                src_tag = "cowork" if getattr(adapter, "cowork_mode", False) else "claude"
+                adapter.approval_handler = lambda t, a, cev, _s=src_tag: self._gate_external_agent_tool(
+                    t, a, source=_s, cancel_event=cev
+                )
             hears = bool(audio_wav and not user_text and adapter.hears_audio)
             delivery_hint = social_note = mirror_reg = ""
 
@@ -819,7 +870,7 @@ class VoiceCallBridge:
                 or not attach_camera
             ):
                 snap_b64 = self._latest_screen_b64
-            elif attach_camera and self._latest_cam_b64 and (now_ts - self._latest_cam_at) <= 15.0:
+            elif (attach_camera or audio_wav is not None) and self._latest_cam_b64 and (now_ts - self._latest_cam_at) <= 15.0:
                 snap_b64 = self._latest_cam_b64
 
             memory_note = ""
@@ -836,6 +887,7 @@ class VoiceCallBridge:
                 except Exception:
                     memory_note = ""
 
+            html_filter = StreamingHtmlTagFilter(preserve_cues=True)
             splitter = StreamingSentenceSplitter()
             full_reply_parts: list[str] = []
             tool_summaries: list[str] = []
@@ -896,6 +948,9 @@ class VoiceCallBridge:
                 use_copilot = bool(
                     self.copilot is not None
                     and self.copilot.enabled
+                    and not self.copilot.cowork_enabled
+                    and adapter is not self.agent_ws
+                    and getattr(adapter, "name", "") != "claude-code"
                     and self.copilot.supports_direct_orchestration(self.config)
                 )
                 if use_copilot:
@@ -921,18 +976,26 @@ class VoiceCallBridge:
                         cancel_event=cancel_ev,
                         **({"audio_wav": audio_wav} if hears else {}),
                     )
+                async def _emit_reply_text(clean_text: str) -> bool:
+                    if not clean_text:
+                        return True
+                    if not full_reply_parts and not await _was_speech():
+                        return False  # nothing was shown or said: the turn never happened
+                    full_reply_parts.append(clean_text)
+                    await self.broadcast({"type": "assistant.text_delta", "text": clean_text})
+                    for seg in splitter.push(clean_text):
+                        await _speak_segment(seg, tone_override=explicit_tone)
+                    return True
+
                 async for ev in turn_iter:
                     if cancel_ev.is_set() or no_speech:
                         break
                     if ev.kind == "text_delta" and ev.text:
-                        if not full_reply_parts and not await _was_speech():
-                            break  # nothing was shown or said: the turn never happened
-                        full_reply_parts.append(ev.text)
                         if ev.tone:
                             explicit_tone = ev.tone
-                        await self.broadcast({"type": "assistant.text_delta", "text": ev.text})
-                        for seg in splitter.push(ev.text):
-                            await _speak_segment(seg, tone_override=explicit_tone)
+                        clean_delta = html_filter.push(ev.text)
+                        if clean_delta and not await _emit_reply_text(clean_delta):
+                            break
                     elif ev.kind == "direct":
                         dpayload: dict[str, Any] = {"source": "bot"}
                         if ev.mood:
@@ -940,6 +1003,11 @@ class VoiceCallBridge:
                         if ev.gesture:
                             dpayload["gesture"] = ev.gesture
                         await http.post(f"{self.engine_url}/v1/live/direct", json=dpayload)
+                    elif ev.kind == "action" and ev.meta:
+                        if self.copilot is not None:
+                            await self.copilot.record_external_action(ev.meta)
+                        else:
+                            await self.broadcast({"type": "copilot.action", "action": ev.meta})
                     elif ev.kind == "overlay" and ev.image_b64:
                         if self.hub is not None and hasattr(self.hub, "set_overlay"):
                             try:
@@ -974,7 +1042,10 @@ class VoiceCallBridge:
                             tool_summaries = [str(s) for s in ev.meta["tool_summaries"] if str(s).strip()]
                         break
 
-                if not cancel_ev.is_set():
+                if not cancel_ev.is_set() and not no_speech:
+                    tail = html_filter.flush()
+                    if tail:
+                        await _emit_reply_text(tail)
                     for seg in splitter.flush():
                         await _speak_segment(seg, tone_override=explicit_tone)
                 if ears_task is not None and not cancel_ev.is_set() and not no_speech:
@@ -988,6 +1059,9 @@ class VoiceCallBridge:
                 for task in (tone_task, ears_task):
                     if task is not None and not task.done():
                         task.cancel()
+                self._mcp_turn_in_flight = False
+                if preempted_by_mcp:
+                    await self.agent_ws.close_implicit_mcp_socket()
 
             if no_speech:
                 return {"ok": True, "skipped": "no_speech"}

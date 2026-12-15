@@ -243,8 +243,196 @@ VISUAL_MIRROR_MOOD: dict[str, str] = {
 }
 
 
+_VOCAL_CUE_TAGS = frozenset(
+    {
+        "whisper",
+        "whispers",
+        "whispering",
+        "soft",
+        "sigh",
+        "sighs",
+        "laugh",
+        "laughs",
+        "chuckle",
+        "excited",
+        "normal",
+    }
+)
+_BLOCK_HTML_TAGS = frozenset(
+    {
+        "br",
+        "hr",
+        "p",
+        "div",
+        "li",
+        "ul",
+        "ol",
+        "tr",
+        "td",
+        "th",
+        "h1",
+        "h2",
+        "h3",
+        "h4",
+        "h5",
+        "h6",
+        "blockquote",
+        "section",
+        "article",
+        "header",
+        "footer",
+        "pre",
+    }
+)
+
+
+class StreamingHtmlTagFilter:
+    """Streaming filter that strips HTML tags (e.g. `<span>...</span>`, `<p>`, `<br>`) across chunk boundaries.
+
+    Preserves non-HTML angle brackets (`3 < 5`, `I <3 this`), square-bracket stage cues (`[laughs]`,
+    `[whispering]`), and optionally angle-bracket vocal cues (`<whisper>`, `</whisper>`, etc.).
+    """
+
+    def __init__(self, *, preserve_cues: bool = True, max_tag_len: int = 512, max_comment_len: int = 2048) -> None:
+        self.preserve_cues = bool(preserve_cues)
+        self._max_tag_len = max_tag_len
+        self._max_comment_len = max_comment_len
+        self._buf = ""
+        self._emitted_any = False
+        self._last_was_space = False
+        self._pending_space = False
+
+    def _emit(self, chunk: str, out: list[str]) -> None:
+        if not chunk:
+            return
+        if self._pending_space:
+            if not self._last_was_space and not chunk[0].isspace():
+                out.append(" ")
+            self._pending_space = False
+        out.append(chunk)
+        if not self._emitted_any and chunk.strip():
+            self._emitted_any = True
+        self._last_was_space = chunk[-1].isspace()
+
+    def _scan_tag(self, buf: str) -> tuple[str, int, str, bool]:
+        """Inspect `buf` starting at `<`. Returns `(kind, end_idx, tag_name, is_comment)`."""
+        if len(buf) < 2:
+            return ("wait", 0, "", False)
+        c1 = buf[1]
+        if c1 == "!":
+            if len(buf) < 4:
+                return ("wait", 0, "", False) if "<!--".startswith(buf) else ("literal", 0, "", False)
+            if not buf.startswith("<!--"):
+                return ("literal", 0, "", False)
+            end = buf.find("-->", 4)
+            if end >= 0:
+                return ("tag", end + 3, "", True)
+            return ("wait", 0, "", False) if len(buf) < self._max_comment_len else ("literal", 0, "", False)
+        if c1 == "/":
+            if len(buf) < 3:
+                return ("wait", 0, "", False)
+            if not (buf[2].isascii() and buf[2].isalpha()):
+                return ("literal", 0, "", False)
+            i = 3
+            while i < len(buf) and buf[i].isascii() and (buf[i].isalnum() or buf[i] in "-:"):
+                i += 1
+            name = buf[2:i].lower()
+            while i < len(buf) and buf[i] in " \t\r\n":
+                i += 1
+            if i >= len(buf):
+                return ("wait", 0, "", False) if len(buf) < self._max_tag_len else ("literal", 0, "", False)
+            if buf[i] == ">":
+                return ("tag", i + 1, name, False)
+            return ("literal", 0, "", False)
+        if c1.isascii() and c1.isalpha():
+            i = 2
+            while i < len(buf) and buf[i].isascii() and (buf[i].isalnum() or buf[i] in "-:"):
+                i += 1
+            if i >= len(buf):
+                return ("wait", 0, "", False) if len(buf) < self._max_tag_len else ("literal", 0, "", False)
+            name = buf[1:i].lower()
+            ch = buf[i]
+            if ch == ">":
+                return ("tag", i + 1, name, False)
+            if ch == "/":
+                if i + 1 >= len(buf):
+                    return ("wait", 0, "", False)
+                if buf[i + 1] == ">":
+                    return ("tag", i + 2, name, False)
+                return ("literal", 0, "", False)
+            if ch not in " \t\r\n":
+                return ("literal", 0, "", False)
+            quote = ""
+            while i < len(buf):
+                cur = buf[i]
+                if quote:
+                    if cur == quote:
+                        quote = ""
+                else:
+                    if cur in "\"'":
+                        quote = cur
+                    elif cur == ">":
+                        return ("tag", i + 1, name, False)
+                    elif cur == "<":
+                        return ("literal", 0, "", False)
+                i += 1
+            return ("wait", 0, "", False) if len(buf) < self._max_tag_len else ("literal", 0, "", False)
+        return ("literal", 0, "", False)
+
+    def push(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self._buf += piece
+        out: list[str] = []
+        while self._buf:
+            lt = self._buf.find("<")
+            if lt < 0:
+                self._emit(self._buf, out)
+                self._buf = ""
+                break
+            if lt > 0:
+                self._emit(self._buf[:lt], out)
+                self._buf = self._buf[lt:]
+            kind, end, name, is_comment = self._scan_tag(self._buf)
+            if kind == "wait":
+                break
+            if kind == "literal":
+                self._emit("<", out)
+                self._buf = self._buf[1:]
+                continue
+            if not is_comment and self.preserve_cues and name in _VOCAL_CUE_TAGS:
+                self._emit(self._buf[:end], out)
+            elif not is_comment and name in _BLOCK_HTML_TAGS and self._emitted_any and not self._last_was_space:
+                self._pending_space = True
+            self._buf = self._buf[end:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        if not self._buf:
+            self._pending_space = False
+            return ""
+        buf = self._buf
+        self._buf = ""
+        # Drop unambiguous truncated closing HTML tags (e.g. `</sp` at max_tokens) and truncated comments.
+        if buf.startswith("<!--") or re.fullmatch(r"</[a-zA-Z][a-zA-Z0-9:-]*\s*", buf):
+            self._pending_space = False
+            return ""
+        out: list[str] = []
+        self._emit(buf, out)
+        self._pending_space = False
+        return "".join(out)
+
+
+def strip_html_tags(text: str, *, preserve_cues: bool = True) -> str:
+    """Strip HTML tags from `text` while preserving non-HTML angle brackets and optional vocal cues."""
+    if not text or "<" not in text:
+        return text or ""
+    flt = StreamingHtmlTagFilter(preserve_cues=preserve_cues)
+    return flt.push(text) + flt.flush()
+
+
 def clean_speakable_text(text: str) -> str:
-    """Strip markdown/code/emojis while keeping Drama 3 inline delivery tags (`[laughs]`, `[whispering]`, `<whisper>`)."""
+    """Strip markdown/code/emojis/HTML tags while keeping Drama 3 inline delivery tags (`[laughs]`, `[whispering]`, `<whisper>`)."""
     if not text:
         return ""
 
@@ -259,7 +447,14 @@ def clean_speakable_text(text: str) -> str:
     # Normalize Drama 3 whisper variants to `[whispering]` for crisp unvoiced onset, and the ways to
     # end a tone to `[normal]`
     out = re.sub(r"\[(?:whispers|whisper)\]|<whisper>", " [whispering] ", out, flags=re.I)
-    out = re.sub(r"</whisper>|\[(?:normal voice|normally)\]", " [normal] ", out, flags=re.I)
+    out = re.sub(
+        r"</(?:whisper|whispers|whispering|soft|excited|normal)>|\[(?:normal voice|normally)\]",
+        " [normal] ",
+        out,
+        flags=re.I,
+    )
+    out = re.sub(r"</(?:sigh|sighs|laugh|laughs|chuckle)>", " ", out, flags=re.I)
+    out = strip_html_tags(out, preserve_cues=True)
     out = re.sub(r"\s+", " ", out).strip()
     return out
 

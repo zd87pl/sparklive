@@ -32,6 +32,7 @@ export class SparkLiveClient extends EventTarget {
     this._screenCanvas = null;
     this._screenVideo = null;
     this._prevScreenLuma = null;
+    this._connectGen = 0;
     this.connected = false;
   }
 
@@ -48,33 +49,37 @@ export class SparkLiveClient extends EventTarget {
     return r.json();
   }
 
-  async connect(videoEl = null, { mic = this.micEnabled, camera = this.cameraEnabled } = {}) {
-    await this.disconnect();
+  async connect(videoEl = null, { mic = this.micEnabled, camera = this.cameraEnabled, preserveAuxMedia = false } = {}) {
+    await this.disconnect({ preserveAuxMedia });
+    const gen = ++this._connectGen;
     this.micEnabled = Boolean(mic);
-    this.cameraEnabled = Boolean(camera);
+    this.cameraEnabled = Boolean(camera || (preserveAuxMedia && this.localCamStream));
 
     // 1. Open interactive `/ws/call` control & event channel
     this._openCallWs();
+    const ws = this.callWs;
 
     // 2. Establish bidirectional WebRTC connection (gives native browser AEC when mic=true!)
     const pc = new RTCPeerConnection({ iceServers: [] });
     this.pc = pc;
-    this.mediaStream = new MediaStream();
+    const mediaStream = new MediaStream();
+    this.mediaStream = mediaStream;
     if (videoEl) {
-      videoEl.srcObject = this.mediaStream;
+      videoEl.srcObject = mediaStream;
       videoEl.playsInline = true;
       videoEl.autoplay = true;
     }
 
     pc.ontrack = (ev) => {
+      if (this._connectGen !== gen) return;
       if (ev.streams && ev.streams[0]) {
         ev.streams[0].getTracks().forEach((t) => {
-          if (!this.mediaStream.getTracks().some((x) => x.id === t.id)) {
-            this.mediaStream.addTrack(t);
+          if (!mediaStream.getTracks().some((x) => x.id === t.id)) {
+            mediaStream.addTrack(t);
           }
         });
       } else if (ev.track) {
-        this.mediaStream.addTrack(ev.track);
+        mediaStream.addTrack(ev.track);
       }
       if (videoEl) {
         videoEl.play?.().catch(() => {});
@@ -83,6 +88,7 @@ export class SparkLiveClient extends EventTarget {
     };
 
     pc.onconnectionstatechange = () => {
+      if (this._connectGen !== gen) return;
       this.connected = pc.connectionState === "connected";
       this._emit("state", { state: pc.connectionState });
     };
@@ -90,6 +96,7 @@ export class SparkLiveClient extends EventTarget {
     const dc = pc.createDataChannel("director");
     this.dc = dc;
     dc.onmessage = (ev) => {
+      if (this._connectGen !== gen) return;
       try {
         this._emit("telemetry", JSON.parse(ev.data));
       } catch {
@@ -97,45 +104,89 @@ export class SparkLiveClient extends EventTarget {
       }
     };
 
-    pc.addTransceiver("video", { direction: "recvonly" });
+    const abortAttempt = (acquiredMic = null) => {
+      if (acquiredMic) {
+        acquiredMic.getTracks().forEach((t) => t.stop());
+      }
+      if (this.localMicStream === acquiredMic) this.localMicStream = null;
+      try { dc.close(); } catch {}
+      if (this.dc === dc) this.dc = null;
+      try { pc.close(); } catch {}
+      if (this.pc === pc) this.pc = null;
+      try { ws?.close(); } catch {}
+      if (this.callWs === ws) this.callWs = null;
+    };
 
-    if (this.micEnabled && navigator.mediaDevices?.getUserMedia) {
-      this.localMicStream = await navigator.mediaDevices.getUserMedia({
-        audio: {
-          echoCancellation: true,
-          noiseSuppression: true,
-          autoGainControl: true,
-          channelCount: 1,
-        },
-        video: false,
-      });
-      const micTrack = this.localMicStream.getAudioTracks()[0];
-      if (micTrack) {
-        pc.addTrack(micTrack, this.localMicStream);
+    let acquiredMic = null;
+    try {
+      pc.addTransceiver("video", { direction: "recvonly" });
+
+      if (this.micEnabled && navigator.mediaDevices?.getUserMedia) {
+        acquiredMic = await navigator.mediaDevices.getUserMedia({
+          audio: {
+            echoCancellation: true,
+            noiseSuppression: true,
+            autoGainControl: true,
+            channelCount: 1,
+          },
+          video: false,
+        });
+        if (this._connectGen !== gen) {
+          abortAttempt(acquiredMic);
+          return;
+        }
+        this.localMicStream = acquiredMic;
+        const micTrack = acquiredMic.getAudioTracks()[0];
+        if (micTrack) {
+          pc.addTrack(micTrack, acquiredMic);
+        } else {
+          pc.addTransceiver("audio", { direction: "recvonly" });
+        }
       } else {
         pc.addTransceiver("audio", { direction: "recvonly" });
       }
-    } else {
-      pc.addTransceiver("audio", { direction: "recvonly" });
-    }
 
-    const offer = await pc.createOffer();
-    await pc.setLocalDescription(offer);
-    const res = await fetch(`${this.url}/offer`, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
-    });
-    if (!res.ok) {
-      throw new Error(`WebRTC /offer failed (HTTP ${res.status})`);
+      const offer = await pc.createOffer();
+      await pc.setLocalDescription(offer);
+      if (this._connectGen !== gen) {
+        abortAttempt(acquiredMic);
+        return;
+      }
+      const res = await fetch(`${this.url}/offer`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ sdp: pc.localDescription.sdp, type: pc.localDescription.type }),
+      });
+      if (this._connectGen !== gen) {
+        abortAttempt(acquiredMic);
+        return;
+      }
+      if (!res.ok) {
+        throw new Error(`WebRTC /offer failed (HTTP ${res.status})`);
+      }
+      const ans = await res.json();
+      if (this._connectGen !== gen) {
+        abortAttempt(acquiredMic);
+        return;
+      }
+      await pc.setRemoteDescription(ans);
+      if (this._connectGen !== gen) {
+        abortAttempt(acquiredMic);
+        return;
+      }
+    } catch (err) {
+      abortAttempt(acquiredMic);
+      throw err;
     }
-    const ans = await res.json();
-    await pc.setRemoteDescription(ans);
 
     if (this.entity) {
       await this.switchEntity(this.entity).catch(() => {});
     }
-    if (this.cameraEnabled) {
+    if (this._connectGen !== gen) {
+      abortAttempt(acquiredMic);
+      return;
+    }
+    if (this.cameraEnabled && !this.localCamStream) {
       await this.startCamera().catch((err) => this._emit("error", { error: String(err) }));
     }
     this.connected = true;
@@ -315,9 +366,12 @@ export class SparkLiveClient extends EventTarget {
     }
   }
 
-  async disconnect() {
-    await this.stopScreen();
-    await this.stopCamera();
+  async disconnect({ preserveAuxMedia = false } = {}) {
+    this._connectGen += 1;
+    if (!preserveAuxMedia) {
+      await this.stopScreen();
+      await this.stopCamera();
+    }
     if (this.localMicStream) {
       this.localMicStream.getTracks().forEach((t) => t.stop());
       this.localMicStream = null;

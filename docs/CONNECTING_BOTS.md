@@ -26,9 +26,13 @@ Each avatar keeps its own mind, and the bridge switches minds when you call a di
 
 ---
 
-## 1. Claude Desktop (Live Two-Way Voice, Webcam Vision & Ambient Presence via MCP)
+## 1. Claude Desktop & Claude Cowork (Live Two-Way Voice, Screen/Webcam Vision & Stage Presence)
 
-Register SparkLive's zero-dependency stdio MCP server into **Claude Desktop** with one command (safely preserving all existing MCP servers and writing a `.sparklive.bak` backup):
+SparkLive integrates with **Claude Desktop** and **Claude Cowork** in two ways:
+
+### A. Inside Claude Desktop & Cowork via MCP (`sparklive mcp`)
+
+Register SparkLive's zero-dependency stdio MCP server into **Claude Desktop** (which also bridges all 10 tools into **Claude Cowork** sessions via `localMcpBridge`) with one command:
 
 ```bash
 # Register in Claude Desktop (macOS & Linux):
@@ -48,11 +52,21 @@ Restart Claude Desktop after installing. Claude Desktop then gains both **live t
   - `avatar_converse` — speaks `text` aloud through the 25 fps avatar and waits (`wait_for_reply=True`) for the human caller's spoken response over `/ws/agent`, returning their transcript (plus an MCP `image/jpeg` content block when `include_camera=True` so Claude Desktop can see the caller through their webcam) while using all of Claude Desktop's other outside-world MCP connectors!
   - `avatar_listen` — connects to `/ws/agent` as `adapter="mcp-agent"` (turning **Claude Desktop / MCP Live** green in the Studio Mind panel) and waits for the next spoken utterance + optional webcam snapshot from the stage.
 - **Ambient embodiment & stage direction**:
-  - `avatar_speak` — speaks text aloud with automatic sentence chunking, Drama 3 expressive voice registers (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`, `whisper`), inline `[laughs]` / `[whispering]` cues, and optional `interrupt=True`.
+  - `avatar_speak` — speaks text aloud with automatic sentence chunking, Drama 3 expressive voice registers (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`, `whisper`), inline `[laughs]` / `[whispering]` cues, live stage captions + HUD cards, and optional `interrupt=True`.
   - `avatar_direct` — sets facial `mood` or triggers a subtle physical `gesture`.
   - `avatar_perform` — plays (or lists with `list_only=True`) filmed 25 fps motion/gesture clips on stage.
   - `avatar_overlay` / `avatar_clear_overlay` — fades a local screenshot, chart, or diagram onto the live avatar video stream and fades back cleanly.
   - `avatar_list`, `avatar_switch`, `avatar_status` — inspects loaded avatars, hot-switches the active avatar on stage, and checks engine health.
+
+### B. Face-to-Face Live Voice & Screen Coworker (`./bin/sparklive attach cowork`)
+
+To have every spoken turn in SparkLive answered directly by **Claude Cowork** with live screen-share / webcam vision, access to your workspace + Cowork files (`~/Claude`), live stage Action HUD pills, and SparkLive's spoken/1-click permission gate:
+
+```bash
+./bin/sparklive attach --url http://127.0.0.1:8790 cowork
+```
+
+Click the **Record** button (`#bRec`) in the Call Dock anytime during a live call to capture a 16:9 HD (`1280×720`) `.mp4`/`.webm` demo recording mixing both the avatar's direct 48 kHz WebRTC voice and your microphone audio (no virtual audio driver needed, even on headphones).
 
 ---
 

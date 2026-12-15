@@ -271,7 +271,7 @@ body.typing #approvalBox { bottom: calc(4.5vh + 150px); }
 .hudcard:hover { border-color: rgba(255,255,255,.36); }
 .hudtop { display: flex; align-items: center; gap: 8px; }
 .hudtop b { flex: 1; min-width: 0; font-weight: 500; color: #fff; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.hudtag { padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.1); font: 11px var(--mono); color: var(--soft); text-transform: uppercase; }
+.hudtag { flex: none; white-space: nowrap; padding: 2px 7px; border-radius: 6px; background: rgba(255,255,255,.1); font: 11px var(--mono); color: var(--soft); text-transform: uppercase; }
 .hudbtn { padding: 2px 8px; border-radius: 6px; font: 500 11px var(--sans); border: 1px solid var(--line-2); background: rgba(255,255,255,.08); color: #fff; transition: background .18s, border-color .18s; }
 .hudbtn.stop { background: rgba(240,68,82,.22); border-color: rgba(240,68,82,.55); color: #fecdd3; }
 .hudbtn.stop:hover { background: rgba(240,68,82,.38); }
@@ -296,6 +296,7 @@ body.typing #approvalBox { bottom: calc(4.5vh + 150px); }
 .aprbtns .deny { background: rgba(240,68,82,.16); color: #fecdd3; border-color: rgba(240,68,82,.4); }
 .aprhint { margin-top: 9px; font-size: 12.5px; color: var(--mute); }
 .db.cp-on { background: linear-gradient(135deg, rgba(34,211,238,.32), rgba(139,112,246,.38)); border: 1px solid rgba(34,211,238,.55); color: #fff; }
+.db.rec-on { background: rgba(240,68,82,.26); border: 1px solid rgba(240,68,82,.75); color: #fecdd3; box-shadow: 0 0 18px rgba(240,68,82,.42); animation: blink 1.4s ease-in-out infinite; }
 .guidebox { padding: 12px 14px; margin-bottom: 14px; border-radius: 13px; background: rgba(34,211,238,.09); border: 1px solid rgba(34,211,238,.28); font-size: 14px; line-height: 1.45; color: var(--ink); }
 .stephead { display: flex; justify-content: space-between; align-items: center; margin-bottom: 10px; font-size: 12px; letter-spacing: .08em; text-transform: uppercase; color: var(--mute); }
 .optcard { display: flex; align-items: flex-start; gap: 11px; width: 100%; padding: 11px 13px; margin-bottom: 8px; border-radius: 12px;
@@ -464,6 +465,7 @@ body.dragging #veil { display: grid; }
     <button class="db" id="bCam" aria-label="Camera" title="Let them see you"></button>
     <button class="db" id="bScreen" aria-label="Share screen" title="Share screen with Co-Pilot"></button>
     <button class="db" id="bCopilot" aria-label="Co-Pilot controls" title="Co-Pilot tools &amp; permissions"></button>
+    <button class="db" id="bRec" aria-label="Record live demo" title="Record live call (avatar + mic audio + stage HUD)"></button>
     <button class="db on" id="bCc" aria-label="Captions" title="Captions"></button>
     <button class="db" id="bKey" aria-label="Write a message" title="Write a message"></button>
     <button class="db" id="bMore" aria-label="Expression, motion, mind" title="Expression, motion, mind"></button>
@@ -525,6 +527,8 @@ const I = {
   bin: svg('<path d="M4.5 7h15M9.5 7V4.5h5V7M6.5 7l1 12.5h9l1-12.5M10 10.5v6M14 10.5v6"/>'),
   screen: svg('<rect x="2.5" y="4" width="19" height="13" rx="2.3"/><path d="M8.5 20h7M12 17v3"/>'),
   shield: svg('<path d="M12 3 4.5 6.2v5.3c0 4.8 3.2 8.9 7.5 10 4.3-1.1 7.5-5.2 7.5-10V6.2L12 3Z"/><path d="m9 12 2 2 4-4"/>'),
+  recDot: svg('<circle cx="12" cy="12" r="8.5"/><circle cx="12" cy="12" r="4.2" fill="currentColor" stroke="none"/>'),
+  recStop: svg('<circle cx="12" cy="12" r="8.8"/><rect x="8.8" y="8.8" width="6.4" height="6.4" rx="1.3" fill="currentColor" stroke="none"/>'),
   pin: svg('<path d="m12 2.8 2.7 5.5 6.1.9-4.4 4.3 1 6.1L12 16.7 6.6 19.6l1-6.1-4.4-4.3 6.1-.9L12 2.8Z"/>', true),
 };
 // The engine paints a head-and-shoulders portrait; this keeps it sitting in the dark room.
@@ -536,7 +540,8 @@ const S = {
   draft: null, edit: "", slug: "", client: null, mic: false, cam: false, screen: false, tab: "express",
   audio: null, tested: {}, models: {}, motion: null, fps: 0, mood: "",
   forge: null, made: null, move: { name: "", prompt: "" }, playing: {},
-  copilot: null, memories: [], memQuery: "", approval: null, hudActions: [], hudOpen: {}, stagedId: "", setup: null, setupAudio: null,
+  copilot: null, memories: [], memQuery: "", approval: null, hudActions: [], hudOpen: {}, stagedId: "", overlayActive: false, setup: null, setupAudio: null,
+  callRec: null,
 };
 
 const j = async (url, opts) => {
@@ -850,7 +855,15 @@ $("dots").addEventListener("click", (e) => {
 });
 
 /* ---------- voice ---------- */
-const spoken = (text) => String(text || "").replace(/\[[^\]]*\]\s*/g, "").trim();
+const spoken = (text) => String(text || "")
+  .replace(/<!--[\s\S]*?(?:-->|$)/g, "")
+  .replace(/<\/?[a-zA-Z][a-zA-Z0-9:-]*(?:\s+(?:"[^"]*"|'[^']*'|[^<>])*?)?\/?>/g, (m) =>
+    /^<\/?(?:br|hr|p|div|li|ul|ol|tr|td|th|h[1-6]|blockquote|section|article|header|footer|pre)\b/i.test(m) ? " " : ""
+  )
+  .replace(/<\/[a-zA-Z][a-zA-Z0-9:-]*\s*$/g, "")
+  .replace(/\[[^\]]*\]\s*/g, "")
+  .replace(/\s+/g, " ")
+  .trim();
 function peaks(wavB64, n = 26) {
   try {
     const bin = atob(wavB64), total = Math.floor((bin.length - 44) / 2), stride = Math.max(1, Math.floor(total / n));
@@ -1399,15 +1412,20 @@ function setLive(kind, text) {
 function wire(client) {
   let said = "";
   client.addEventListener("telemetry", (e) => {
+    if (S.client !== client) return;
     const t = e.detail || {};
     document.body.classList.toggle("speaking", t.state === "speaking");
+    S.overlayActive = Boolean(t.overlay_active);
     if (t.mood && t.mood !== (ENGINE_MOOD[S.mood] || S.mood)) { S.mood = studioMood(t.mood); drawTag(); if (S.tab === "express") renderDrawer(); }
   });
+  client.addEventListener("track", () => { if (S.client === client) syncCallRecAudio(); });
   client.addEventListener("state", (e) => {
+    if (S.client !== client) return;
     const st = e.detail?.state;
     if (st === "failed" || st === "disconnected") setLive("bad", "Connection lost");
   });
   client.addEventListener("event", (e) => {
+    if (S.client !== client) return;
     const ev = e.detail || {};
     if (ev.type === "user.speech_start") setCaption("…", { you: true });
     else if (ev.type === "user.transcript" && ev.text) { said = ""; setCaption(ev.text, { you: true }); }
@@ -1426,6 +1444,7 @@ function wire(client) {
     else if (ev.type === "copilot.config" && ev.config) { if (S.copilot) S.copilot.config = ev.config; drawDock(); if (document.body.classList.contains("drawer") && S.tab === "copilot") renderDrawer(); }
   });
   client.addEventListener("screen", (e) => {
+    if (S.client !== client) return;
     S.screen = Boolean(e.detail?.enabled);
     syncPipStream();
     drawDock();
@@ -1448,10 +1467,22 @@ function drawDock() {
   $("bCam").classList.toggle("on", S.cam);
   $("bScreen").classList.toggle("on", S.screen);
   const cpOn = Boolean(S.copilot?.config?.enabled);
+  const cwOn = Boolean(cpOn && S.copilot?.config?.cowork_enabled);
   $("bCopilot").classList.toggle("cp-on", cpOn);
-  $("bCopilot").title = cpOn ? `Co-Pilot on (${S.copilot?.config?.permission_mode || "supervised"})` : "Co-Pilot off — click to configure";
+  $("bCopilot").title = cpOn
+    ? `${cwOn ? "Claude Cowork + Co-Pilot" : "Co-Pilot"} on (${S.copilot?.config?.permission_mode || "supervised"})`
+    : "Co-Pilot & Claude Cowork — click to configure";
+  const isRec = Boolean(S.callRec);
+  $("bRec").innerHTML = isRec ? I.recStop : I.recDot;
+  $("bRec").classList.toggle("rec-on", isRec);
+  $("bRec").title = isRec ? "Stop & download demo recording" : "Record live call (16:9 HD + avatar & mic audio)";
   $("pip").hidden = !(S.cam || S.screen);
   $("pip").classList.toggle("screen", S.screen);
+}
+function fmtRecClock() {
+  if (!S.callRec) return "";
+  const secs = Math.max(0, Math.floor((performance.now() - S.callRec.t0) / 1000));
+  return `REC ${Math.floor(secs / 60)}:${String(secs % 60).padStart(2, "0")}`;
 }
 function syncPipStream() {
   const c = S.client;
@@ -1464,12 +1495,336 @@ function countFrames(video) {
   const step = (now) => {
     if (S.scene !== "call" || !S.client) return;
     n += 1;
-    if (now - t0 >= 1000) { S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now; setLive("ok", `Live · ${S.fps} fps`); }
+    if (now - t0 >= 1000) {
+      S.fps = Math.round((n * 1000) / (now - t0)); n = 0; t0 = now;
+      const rc = fmtRecClock();
+      setLive(rc ? "bad" : "ok", rc ? `${rc} · ${S.fps} fps` : `Live · ${S.fps} fps`);
+    }
     video.requestVideoFrameCallback(step);
   };
   if (video.requestVideoFrameCallback) video.requestVideoFrameCallback(step);
 }
+
+function createBestMediaRecorder(stream) {
+  if (typeof MediaRecorder === "undefined") throw new Error("This browser does not support MediaRecorder.");
+  const candidates = [
+    "video/mp4;codecs=avc1.42E01E,mp4a.40.2",
+    "video/mp4;codecs=avc1,mp4a.40.2",
+    "video/mp4",
+    "video/webm;codecs=vp9,opus",
+    "video/webm;codecs=vp8,opus",
+    "video/webm",
+    "",
+  ];
+  const baseOpts = { videoBitsPerSecond: 6_000_000, audioBitsPerSecond: 128_000 };
+  for (const mime of candidates) {
+    if (mime && MediaRecorder.isTypeSupported && !MediaRecorder.isTypeSupported(mime)) continue;
+    try {
+      return new MediaRecorder(stream, mime ? { ...baseOpts, mimeType: mime } : baseOpts);
+    } catch {}
+  }
+  return new MediaRecorder(stream);
+}
+
+function buildStageVignetteBuffers(figSize) {
+  const figCv = document.createElement("canvas");
+  figCv.width = figSize; figCv.height = figSize;
+  const figCtx = figCv.getContext("2d");
+  const maskCv = document.createElement("canvas");
+  maskCv.width = figSize; maskCv.height = figSize;
+  const mctx = maskCv.getContext("2d");
+  // Exact Canvas 2D equivalent of `#figure`'s CSS `radial-gradient(ellipse 47% 76% at 50% 63%, #000 54%, transparent 100%)`
+  mctx.save();
+  mctx.translate(figSize * 0.50, figSize * 0.63);
+  mctx.scale(0.47, 0.76);
+  const mg = mctx.createRadialGradient(0, 0, 0, 0, 0, figSize);
+  mg.addColorStop(0, "rgba(0,0,0,1)");
+  mg.addColorStop(0.54, "rgba(0,0,0,1)");
+  mg.addColorStop(0.80, "rgba(0,0,0,0.42)");
+  mg.addColorStop(1, "rgba(0,0,0,0)");
+  mctx.fillStyle = mg;
+  mctx.fillRect(-figSize * 2, -figSize * 2, figSize * 4, figSize * 4);
+  mctx.restore();
+  return { figCv, figCtx, maskCv };
+}
+
+function drawCallRecFrame(ctx, W, H, vig) {
+  ctx.fillStyle = "#06080f";
+  ctx.fillRect(0, 0, W, H);
+  const pulse = document.body.classList.contains("speaking") ? 1 + 0.05 * Math.sin(performance.now() / 240) : 1;
+
+  // Ambient cyan & violet studio aura
+  const g1 = ctx.createRadialGradient(W * 0.40, H * 0.66, 16, W * 0.40, H * 0.66, 370 * pulse);
+  g1.addColorStop(0, "rgba(34,211,238,0.40)");
+  g1.addColorStop(1, "rgba(34,211,238,0)");
+  ctx.fillStyle = g1;
+  ctx.fillRect(0, 0, W, H);
+
+  const g2 = ctx.createRadialGradient(W * 0.60, H * 0.62, 16, W * 0.60, H * 0.62, 390 * pulse);
+  g2.addColorStop(0, "rgba(139,112,246,0.42)");
+  g2.addColorStop(1, "rgba(139,112,246,0)");
+  ctx.fillStyle = g2;
+  ctx.fillRect(0, 0, W, H);
+
+  const rrect = (x, y, w, h, r) => {
+    ctx.beginPath();
+    if (ctx.roundRect) ctx.roundRect(x, y, w, h, r);
+    else ctx.rect(x, y, w, h);
+  };
+
+  // Live 25 fps neural avatar stage (seamless radial vignette, or unclipped frame when an overlay is projected)
+  const liveVid = $("live"), stillImg = $("still");
+  const srcEl = (liveVid && liveVid.readyState >= 2 && liveVid.videoWidth > 0) ? liveVid
+    : (stillImg && stillImg.complete && stillImg.naturalWidth > 0 ? stillImg : null);
+  if (srcEl) {
+    const figSize = vig ? vig.figCv.width : H;
+    const fx = Math.round((W - figSize) / 2), fy = H - figSize;
+    if (S.overlayActive || S.stagedId || !vig) {
+      const ow = Math.round(H * 0.86), ox = Math.round((W - ow) / 2), oy = Math.round((H - ow) / 2);
+      ctx.save();
+      rrect(ox, oy, ow, ow, 22);
+      ctx.clip();
+      ctx.drawImage(srcEl, ox, oy, ow, ow);
+      ctx.restore();
+    } else {
+      const { figCv, figCtx, maskCv } = vig;
+      figCtx.globalCompositeOperation = "source-over";
+      figCtx.clearRect(0, 0, figSize, figSize);
+      figCtx.drawImage(srcEl, 0, 0, figSize, figSize);
+      figCtx.globalCompositeOperation = "destination-in";
+      figCtx.drawImage(maskCv, 0, 0);
+      ctx.drawImage(figCv, fx, fy);
+    }
+  }
+
+  // Brand & live status header
+  ctx.font = "600 19px -apple-system, BlinkMacSystemFont, sans-serif";
+  ctx.fillStyle = "#f4f6fb";
+  ctx.fillText("SparkLive", 32, 42);
+  if (S.slug) {
+    ctx.font = "400 14px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = "#8d95a8";
+    ctx.fillText(`${nameOf(S.slug)}${S.mood ? ` · ${S.mood}` : ""}${S.health?.device ? ` · ${S.health.device}` : ""}`, 32, 63);
+  }
+
+  const cwActive = Boolean((S.copilot?.config?.enabled && S.copilot?.config?.cowork_enabled) || S.agent?.connected);
+  const badgeTxt = `${S.fps ? `Live · ${S.fps} fps` : "Live"}${cwActive ? " · Cowork" : (S.copilot?.config?.enabled ? " · Co-Pilot" : "")}`;
+  ctx.font = "500 13.5px -apple-system, BlinkMacSystemFont, sans-serif";
+  const bw = Math.ceil(ctx.measureText(badgeTxt).width + 38);
+  rrect(W - bw - 28, 22, bw, 32, 16);
+  ctx.fillStyle = "rgba(22,27,40,0.82)"; ctx.fill();
+  ctx.strokeStyle = "rgba(255,255,255,0.16)"; ctx.lineWidth = 1; ctx.stroke();
+  ctx.beginPath(); ctx.arc(W - bw - 12, 38, 4.5, 0, Math.PI * 2);
+  ctx.fillStyle = "#34d399"; ctx.fill();
+  ctx.fillStyle = "#e2e8f0"; ctx.fillText(badgeTxt, W - bw, 43);
+
+  // Top-left Co-Pilot / Cowork Action HUD cards
+  let hy = 84;
+  for (const a of S.hudActions.slice(0, 4)) {
+    const cw = 340, ch = a.summary ? 56 : 38;
+    rrect(28, hy, cw, ch, 12);
+    ctx.fillStyle = "rgba(14,18,29,0.86)"; ctx.fill();
+    ctx.strokeStyle = "rgba(255,255,255,0.2)"; ctx.lineWidth = 1; ctx.stroke();
+    const dotCol = a.status === "running" ? "#22d3ee" : a.status === "ok" ? "#34d399" : (a.status === "denied" || a.status === "cancelled") ? "#fbbf24" : "#f04452";
+    ctx.beginPath(); ctx.arc(43, hy + 19, 4.2, 0, Math.PI * 2); ctx.fillStyle = dotCol; ctx.fill();
+    ctx.font = "600 13px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(scrubStageText(a.headline || "").slice(0, 34), 55, hy + 23);
+    const tag = scrubStageText(a.source || "copilot").toUpperCase().slice(0, 10);
+    ctx.font = "600 10px ui-monospace, SFMono-Regular, Menlo, monospace";
+    const tw = ctx.measureText(tag).width + 12;
+    rrect(28 + cw - tw - 10, hy + 10, tw, 18, 5);
+    ctx.fillStyle = "rgba(255,255,255,0.1)"; ctx.fill();
+    ctx.fillStyle = "#cbd5e1"; ctx.fillText(tag, 28 + cw - tw - 4, hy + 23);
+    if (a.summary) {
+      ctx.font = "400 11.5px -apple-system, BlinkMacSystemFont, sans-serif";
+      ctx.fillStyle = "#94a3b8";
+      ctx.fillText(scrubStageText(a.summary).slice(0, 46), 43, hy + 43);
+    }
+    hy += ch + 8;
+  }
+
+  // Bottom-right Screen Share / Webcam PiP
+  const pipVid = $("selfCam");
+  if ((S.screen || S.cam) && pipVid && pipVid.readyState >= 2 && pipVid.videoWidth > 0) {
+    const pw = S.screen ? 304 : 156, ph = S.screen ? 190 : 156;
+    const px = W - pw - 28, py = H - ph - 26;
+    ctx.save();
+    rrect(px, py, pw, ph, 14);
+    ctx.fillStyle = "#05070d"; ctx.fill();
+    ctx.clip();
+    if (S.screen) {
+      const scale = Math.min(pw / pipVid.videoWidth, ph / pipVid.videoHeight);
+      const dw = pipVid.videoWidth * scale, dh = pipVid.videoHeight * scale;
+      ctx.drawImage(pipVid, px + (pw - dw) / 2, py + (ph - dh) / 2, dw, dh);
+    } else {
+      ctx.translate(px + pw, py); ctx.scale(-1, 1);
+      ctx.drawImage(pipVid, 0, 0, pw, ph);
+    }
+    ctx.restore();
+    rrect(px, py, pw, ph, 14);
+    ctx.strokeStyle = "rgba(255,255,255,0.26)"; ctx.lineWidth = 1.5; ctx.stroke();
+  }
+
+  // Active Permission Approval prompt card
+  if (S.approval) {
+    const aw = 460, ah = 96, ax = Math.round((W - aw) / 2), ay = H - 208;
+    rrect(ax, ay, aw, ah, 15);
+    ctx.fillStyle = "rgba(15,19,32,0.94)"; ctx.fill();
+    ctx.strokeStyle = S.approval.high_hazard ? "rgba(251,191,36,0.8)" : "rgba(34,211,238,0.6)";
+    ctx.lineWidth = 1.5; ctx.stroke();
+    ctx.font = "600 11px ui-monospace, SFMono-Regular, Menlo, monospace";
+    ctx.fillStyle = S.approval.high_hazard ? "#fbbf24" : "#22d3ee";
+    ctx.fillText(`PERMISSION NEEDED · ${String(S.approval.source || "COPILOT").toUpperCase()}`, ax + 16, ay + 24);
+    ctx.font = "600 15px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = "#ffffff";
+    ctx.fillText(scrubStageText(S.approval.headline || "").slice(0, 50), ax + 16, ay + 48);
+    ctx.font = "400 12px -apple-system, BlinkMacSystemFont, sans-serif";
+    ctx.fillStyle = "#94a3b8";
+    ctx.fillText("Say “Yes, go ahead” or “No, skip it” aloud, or click Allow / Deny", ax + 16, ay + 74);
+  }
+
+  // Live spoken caption bar
+  const capEl = $("caption");
+  const capTxt = (capEl && capEl.classList.contains("on") && !document.body.classList.contains("nocc")) ? capEl.textContent.trim() : "";
+  if (capTxt) {
+    const isYou = capEl.classList.contains("you");
+    ctx.font = isYou ? "400 18px -apple-system, BlinkMacSystemFont, sans-serif" : "500 22px -apple-system, BlinkMacSystemFont, sans-serif";
+    const maxW = W - 260;
+    const words = capTxt.split(/\s+/);
+    const lines = [];
+    let cur = "";
+    for (const w of words) {
+      const cand = cur ? `${cur} ${w}` : w;
+      if (ctx.measureText(cand).width > maxW && cur) { lines.push(cur); cur = w; }
+      else cur = cand;
+    }
+    if (cur) lines.push(cur);
+    const vis = lines.slice(-2);
+    const lh = isYou ? 25 : 30;
+    const boxW = Math.min(maxW + 36, Math.max(...vis.map((l) => ctx.measureText(l).width)) + 36);
+    const boxH = vis.length * lh + 16;
+    const bx = Math.round((W - boxW) / 2), by = H - boxH - 28;
+    rrect(bx, by, boxW, boxH, 11);
+    ctx.fillStyle = "rgba(8,10,18,0.74)"; ctx.fill();
+    ctx.fillStyle = isYou ? "#c9cfdb" : "#f4f6fb";
+    ctx.textAlign = "center";
+    vis.forEach((ln, idx) => ctx.fillText(ln, W / 2, by + 23 + idx * lh));
+    ctx.textAlign = "start";
+  }
+}
+
+function syncCallRecAudio() {
+  const cr = S.callRec;
+  if (!cr) return;
+  const remoteStream = $("live")?.srcObject;
+  const rTrack = remoteStream?.getAudioTracks?.()[0];
+  if (remoteStream && rTrack && rTrack.readyState === "live" && cr.remoteTrackId !== rTrack.id) {
+    try {
+      if (cr.remoteNode) { try { cr.remoteNode.disconnect(); } catch {} }
+      // Pass `remoteStream` directly (not `new MediaStream([rTrack])`) so Chromium pumps `<video>.srcObject` WebRTC audio
+      cr.remoteNode = cr.audioCtx.createMediaStreamSource(remoteStream);
+      cr.remoteNode.connect(cr.audioDest);
+      cr.remoteTrackId = rTrack.id;
+    } catch {}
+  }
+  const micStream = S.client?.localMicStream;
+  const mTrack = micStream?.getAudioTracks?.()[0];
+  if (micStream && mTrack && mTrack.readyState === "live" && cr.micTrackId !== mTrack.id) {
+    try {
+      if (cr.micNode) { try { cr.micNode.disconnect(); } catch {} }
+      cr.micNode = cr.audioCtx.createMediaStreamSource(micStream);
+      cr.micNode.connect(cr.audioDest);
+      cr.micTrackId = mTrack.id;
+    } catch {}
+  }
+}
+
+async function startCallRecording() {
+  if (S.callRec || S.scene !== "call") return;
+  if (typeof MediaRecorder === "undefined") return toast("This browser does not support MediaRecorder.");
+  try {
+    const W = 1280, H = 720;
+    const cv = document.createElement("canvas");
+    cv.width = W; cv.height = H;
+    const ctx = cv.getContext("2d");
+    const vig = buildStageVignetteBuffers(H);
+    drawCallRecFrame(ctx, W, H, vig);
+    const canvasStream = cv.captureStream(30);
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    const audioCtx = new AudioCtx({ sampleRate: 48000 });
+    if (audioCtx.state === "suspended") void audioCtx.resume().catch(() => {});
+    const audioDest = audioCtx.createMediaStreamDestination();
+    // Silent keep-alive oscillator ensures continuous audio clock even before first spoken syllable
+    const osc = audioCtx.createOscillator(), zeroGain = audioCtx.createGain();
+    zeroGain.gain.value = 0;
+    osc.connect(zeroGain); zeroGain.connect(audioDest); osc.start();
+
+    const mixed = new MediaStream([
+      ...canvasStream.getVideoTracks(),
+      ...audioDest.stream.getAudioTracks(),
+    ]);
+    const recorder = createBestMediaRecorder(mixed);
+    const mime = recorder.mimeType || "video/webm";
+    const chunks = [];
+    const slugSnap = S.slug || "call";
+    recorder.ondataavailable = (ev) => { if (ev.data && ev.data.size > 0) chunks.push(ev.data); };
+    const donePromise = new Promise((resolve) => {
+      recorder.onstop = () => {
+        try { osc.stop(); } catch {}
+        canvasStream.getTracks().forEach((t) => t.stop());
+        audioCtx.close().catch(() => {});
+        if (chunks.length) {
+          const effMime = recorder.mimeType || mime || "video/webm";
+          const ext = effMime.includes("mp4") ? "mp4" : "webm";
+          const blob = new Blob(chunks, { type: effMime });
+          const url = URL.createObjectURL(blob);
+          const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+          const a = document.createElement("a");
+          a.href = url;
+          a.download = `sparklive-${slugSnap}-${stamp}.${ext}`;
+          document.body.appendChild(a);
+          a.click();
+          a.remove();
+          setTimeout(() => URL.revokeObjectURL(url), 15000);
+          toast(`Saved demo recording (${(blob.size / (1024 * 1024)).toFixed(1)} MB .${ext})`);
+        }
+        resolve();
+      };
+    });
+
+    const paintTimer = setInterval(() => { syncCallRecAudio(); drawCallRecFrame(ctx, W, H, vig); }, 33);
+    S.callRec = { recorder, audioCtx, audioDest, paintTimer, donePromise, t0: performance.now(), remoteTrackId: "", micTrackId: "", remoteNode: null, micNode: null };
+    syncCallRecAudio();
+    recorder.start(500);
+    drawDock();
+    setLive("bad", `${fmtRecClock()}${S.fps ? ` · ${S.fps} fps` : ""}`);
+  } catch (err) {
+    S.callRec = null;
+    drawDock();
+    toast(`Could not start recording: ${err.message}`);
+  }
+}
+
+async function stopCallRecording() {
+  const cr = S.callRec;
+  if (!cr) return;
+  S.callRec = null;
+  clearInterval(cr.paintTimer);
+  drawDock();
+  if (S.scene === "call" && S.client) setLive("ok", S.fps ? `Live · ${S.fps} fps` : "Live");
+  try {
+    if (cr.recorder.state !== "inactive") cr.recorder.stop();
+    await cr.donePromise;
+  } catch {}
+}
 async function startCall(slug) {
+  if (S.client) {
+    const prev = S.client;
+    S.client = null;
+    void prev.disconnect().catch(() => {});
+  }
   S.slug = slug; S.mood = ""; S.edit = ""; S.draft = null; S.motion = null; S.made = null; S.fps = 0;
   const video = $("live");
   video.classList.remove("on");
@@ -1516,6 +1871,7 @@ async function startCall(slug) {
     : "Browsers allow the microphone only over https or on localhost. Here you can type.");
 }
 async function endCall() {
+  if (S.callRec) await stopCallRecording();
   const client = S.client;
   S.client = null;
   S.screen = false;
@@ -1547,13 +1903,17 @@ $("bMic").addEventListener("click", async () => {
   if (!canTalk()) return toast(talkHere() ? `To talk, open ${talkHere()}: browsers allow the microphone only over https.`
     : "The microphone needs https or localhost. You can still write to them.");
   try {
-    await c.connect($("live"), { mic: true });
+    await c.connect($("live"), { mic: true, preserveAuxMedia: true });
     S.mic = Boolean(c.localMicStream);
+    syncCallRecAudio();
+    syncPipStream();
     $("live").muted = false;
     if (S.mic) closeSay();
   } catch (err) {
     toast("The microphone is blocked for this page. You can still write to them.");
-    await c.connect($("live"), { mic: false }).catch(() => {});
+    await c.connect($("live"), { mic: false, preserveAuxMedia: true }).catch(() => {});
+    syncCallRecAudio();
+    syncPipStream();
   }
   drawDock();
 });
@@ -1586,6 +1946,7 @@ $("bCopilot").addEventListener("click", () => {
   if (document.body.classList.contains("drawer") && S.tab === "copilot") closeDrawer();
   else openDrawer("copilot");
 });
+$("bRec").addEventListener("click", () => (S.callRec ? stopCallRecording() : startCallRecording()));
 $("bCc").addEventListener("click", () => $("bCc").classList.toggle("on", !document.body.classList.toggle("nocc")));
 $("bKey").addEventListener("click", () => (document.body.classList.contains("typing") ? closeSay() : openSay()));
 $("bEnd").addEventListener("click", endCall);
@@ -2022,12 +2383,20 @@ function renderCopilotTab(pane) {
     refreshCopilot().then(() => S.tab === "copilot" && renderDrawer());
     return;
   }
-  const servers = cp.mcp_servers || [], actions = cp.recent_actions || [];
+  const servers = cp.mcp_servers || [], actions = cp.recent_actions || [], cw = cp.environment?.cowork || {};
   pane.innerHTML = `
     <div class="row" style="justify-content:space-between;align-items:center;margin-bottom:14px">
       <span><b style="color:#fff">Co-Pilot Autonomy</b><br><small style="color:var(--mute)">${cp.tool_count || 0} active tools · ${esc(cfg.workspace_display || "<workspace>")}</small></span>
       <button class="chip ${cfg.enabled ? "on" : ""}" data-cp-toggle="1">${cfg.enabled ? "Enabled" : "Off"}</button>
     </div>
+    ${cw.available ? `<div class="memrow" style="margin-bottom:14px;border-color:${cfg.enabled && cfg.cowork_enabled ? "rgba(34,211,238,.65)" : "var(--line-2)"};background:${cfg.enabled && cfg.cowork_enabled ? "rgba(34,211,238,.09)" : "rgba(0,0,0,.26)"}">
+      <div class="memhead">
+        <i class="dot ${cfg.enabled && cfg.cowork_enabled ? "ok" : ""}"></i>
+        <b>Claude Cowork</b><span class="hudtag">${cw.desktop_engine ? "desktop" : "cli"}</span>
+        <button class="chip ${cfg.enabled && cfg.cowork_enabled ? "on" : ""}" style="padding:4px 10px;font-size:12.5px" data-cp-cowork="1">${cfg.enabled && cfg.cowork_enabled ? "Active" : "Use Cowork"}</button>
+      </div>
+      <div class="membody" style="font-size:12.5px;color:var(--mute)">Routes live voice &amp; screen-share turns directly to Claude Cowork${cw.user_files_display ? ` (${esc(cw.user_files_display)} + workspace)` : ""} with voice/click permission gating.</div>
+    </div>` : ""}
     <p class="cap">Workspace Folder</p>
     <div class="pair" style="margin:0 0 14px">
       <input id="cpWorkspaceInput" value="${esc(cfg.workspace_dir || cfg.workspace_display || "")}" placeholder="~/git/my-project" style="flex:1;padding:9px 12px;border-radius:10px;background:rgba(0,0,0,.26);border:1px solid var(--line-2);outline:0" />
@@ -2108,6 +2477,13 @@ $("pane").addEventListener("click", async (e) => {
     if (b.dataset.cpToggle) {
       const r = await send("/v1/copilot/config", { enabled: !cfg.enabled });
       if (r.ok) { S.copilot = r.status; drawDock(); renderDrawer(); if (S.scene === "home") renderHome(); }
+    } else if (b.dataset.cpCowork) {
+      const nextCw = !(cfg.enabled && cfg.cowork_enabled);
+      const r = await send("/v1/copilot/config", nextCw ? { enabled: true, cowork_enabled: true } : { cowork_enabled: false });
+      if (r.ok) {
+        S.copilot = r.status; drawDock(); renderDrawer(); if (S.scene === "home") renderHome();
+        toast(nextCw ? "Claude Cowork is now active on live voice & screen-share turns." : "Switched back to local SparkLive Co-Pilot.");
+      } else toast(r.error);
     } else if (b.dataset.cpWs) {
       const wsVal = $("cpWorkspaceInput")?.value.trim() || "";
       if (!wsVal) return $("cpWorkspaceInput")?.focus();
@@ -2441,7 +2817,7 @@ window.addEventListener("keydown", (e) => {
 
 $("gear").innerHTML = I.gear;
 $("askGo").innerHTML = I.spark;
-$("bCam").innerHTML = I.cam; $("bScreen").innerHTML = I.screen; $("bCopilot").innerHTML = I.shield; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
+$("bCam").innerHTML = I.cam; $("bScreen").innerHTML = I.screen; $("bCopilot").innerHTML = I.shield; $("bRec").innerHTML = I.recDot; $("bCc").innerHTML = I.cc; $("bKey").innerHTML = I.key; $("bMore").innerHTML = I.spark; $("bEnd").innerHTML = I.end;
 $("drawerX").innerHTML = I.x;
 drawDock();
 

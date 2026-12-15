@@ -1,11 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-import os
 import time
 import numpy as np
 
-os.environ.setdefault("SPARKLIVE_ENABLE_WEBRTC", "0")
-
-from gateway.webrtc_gateway import (  # noqa: E402
+from gateway.webrtc_gateway import (
     GlitterMediaHub,
     OPUS_SAMPLES_PER_PKT,
     PreparedFrame,

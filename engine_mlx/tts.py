@@ -26,6 +26,8 @@ from typing import Any
 import numpy as np
 from scipy.signal import resample_poly
 
+from bridge.embodiment import strip_html_tags
+
 from . import detect_apple_silicon
 
 TARGET_SR = 44100
@@ -79,13 +81,14 @@ _KOKORO_STYLE_RECIPES: dict[str, tuple[dict[str, float], dict[str, float]]] = {
 }
 
 _CUE_RE = re.compile(
-    r"\[([^\]]{1,32})\]|<((?:whisper|whispers|whispering|/whisper|soft|sigh|sighs|laugh|laughs|chuckle|excited|normal)[^>]*)>",
+    r"\[([^\]]{1,32})\]|<(/?(?:whisper|whispers|whispering|soft|sigh|sighs|laugh|laughs|chuckle|excited|normal)[^>]*)>",
     re.IGNORECASE,
 )
 
 
 def clean_spoken_text(text: str) -> tuple[str, list[str]]:
-    """Strip inline stage cues like `[laughs]` or `[whispering]` and return `(clean_text, cues)`."""
+    """Strip HTML tags and inline stage cues like `[laughs]` or `[whispering]` and return `(clean_text, cues)`."""
+    text = strip_html_tags(text, preserve_cues=True)
     cues: list[str] = []
     for m in _CUE_RE.finditer(text):
         raw = (m.group(1) or m.group(2) or "").strip().lower()
@@ -99,7 +102,7 @@ def clean_spoken_text(text: str) -> tuple[str, list[str]]:
 def _cue_to_effect(cue: str, base_register: str) -> tuple[str | None, float, float, int]:
     """Map an inline cue to `(register_override, speed_mult, gain_mult, pre_pause_ms)`."""
     c = cue.strip().lower()
-    if c in ("/whisper", "normal", "normal voice", "normally"):
+    if c.startswith("/") or c in ("normal", "normal voice", "normally"):
         return (base_register if base_register != "whisper" else "warm", 1.0, 1.0, 45)
     if "whisper" in c:
         return ("whisper", 0.94, 0.82, 75)
@@ -128,6 +131,7 @@ def _plan_expressive_clauses(
     Returns list of `(spoken_text, register, speed_mult, gain_mult, pre_pause_ms, is_whisper)`.
     Plain text with no mid-sentence cues stays a single clause for maximum Metal speed.
     """
+    text = strip_html_tags(text, preserve_cues=True)
     reg = base_register.lower() if base_register.lower() in REGISTER_PROFILES else "warm"
     matches = list(_CUE_RE.finditer(text))
     if not matches:
@@ -283,7 +287,17 @@ def _resolve_cached_hf_path(model_id: str) -> str:
     try:
         from huggingface_hub import snapshot_download
 
-        return snapshot_download(repo_id=model_id, local_files_only=True)
+        try:
+            return snapshot_download(repo_id=model_id, local_files_only=True)
+        except Exception:
+            snap = snapshot_download(
+                repo_id=model_id,
+                allow_patterns=["*.json", "*.safetensors"],
+                local_files_only=True,
+            )
+            if (Path(snap) / "config.json").is_file():
+                return snap
+            return model_id
     except Exception:
         return model_id
 
@@ -376,7 +390,7 @@ class MLXTTS:
         # Gentle +-2.5 dB clamp so reference alignment stays natural
         return max(0.75, min(1.33, 0.5 + 0.5 * ratio))
 
-    def _prepare_kokoro_voices(self, model: Any) -> None:
+    def _prepare_kokoro_voices(self, model: Any, resolved_path: str = "") -> None:
         """Pre-load and blend Kokoro register style tensors so per-turn synthesis does zero disk I/O."""
         get_pipe = getattr(model, "_get_pipeline", None)
         if not callable(get_pipe):
@@ -386,6 +400,10 @@ class MLXTTS:
         if getattr(model, "repo_id", None) is None and "/" in str(self.model_id):
             model.repo_id = self.model_id
         pipe = get_pipe("a")
+        if resolved_path:
+            rp = Path(resolved_path)
+            if rp.is_dir() and getattr(pipe, "model_path", None) is None:
+                pipe.model_path = rp
         self._kokoro_pipeline = pipe
 
         # Collect all base voice tensors needed across our 6 registers + whisper
@@ -426,7 +444,18 @@ class MLXTTS:
                 from mlx_audio.tts.utils import load_model
 
                 resolved = _resolve_cached_hf_path(self.model_id)
-                model = load_model(resolved)
+                load_kwargs: dict[str, Any] = {}
+                if resolved != self.model_id and Path(resolved).is_dir():
+                    try:
+                        from mlx_audio.utils import get_model_name_parts
+
+                        load_kwargs["model_name_parts"] = get_model_name_parts(self.model_id)
+                    except Exception:
+                        pass
+                    resolved_input: Any = Path(resolved)
+                else:
+                    resolved_input = resolved
+                model = load_model(resolved_input, **load_kwargs)
                 if getattr(model, "repo_id", None) is None and "/" in str(self.model_id):
                     model.repo_id = self.model_id
 
@@ -439,7 +468,7 @@ class MLXTTS:
                 except (TypeError, ValueError):
                     self._supports_ref_audio = False
 
-                self._prepare_kokoro_voices(model)
+                self._prepare_kokoro_voices(model, resolved_path=resolved)
                 self._model = model
                 self._active_backend = "mlx-audio"
                 self._mlx_failed = False

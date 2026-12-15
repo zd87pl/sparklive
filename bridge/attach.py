@@ -38,6 +38,7 @@ import threading
 import urllib.error
 import urllib.parse
 import urllib.request
+import uuid
 from typing import Any, AsyncIterator
 
 try:
@@ -908,6 +909,8 @@ def _has_antigravity_sdk() -> bool:
 
 def _default_agent_name(bot_kind: str) -> str:
     kind = bot_kind.strip().lower()
+    if kind in ("cowork", "coworker", "claude-cowork", "claude_cowork"):
+        return "Claude Cowork"
     if kind in ("antigravity", "agy"):
         return "Google Antigravity"
     if kind in ("grok", "xai"):
@@ -936,14 +939,17 @@ def _build_local_adapter(
     sys_prompt = system_prompt.strip() or DEFAULT_VOICE_SYSTEM_PROMPT
     extra = shlex.split(extra_args) if extra_args.strip() else []
 
-    if kind in ("claude", "claude-code", "claude_code"):
+    if kind in ("claude", "claude-code", "claude_code", "cowork", "coworker", "claude-cowork", "claude_cowork"):
         if ClaudeCodeAdapter is None:  # pragma: no cover
             raise RuntimeError("ClaudeCodeAdapter requires bridge.adapters")
+        is_cowork = kind in ("cowork", "coworker", "claude-cowork", "claude_cowork")
         return ClaudeCodeAdapter(
             binary=binary or "claude",
             cwd=cwd or os.getcwd(),
             extra_args=extra,
             system_prompt=sys_prompt,
+            cowork_mode=is_cowork,
+            permission_prompt_stdio=is_cowork,
         )
 
     if kind == "codex":
@@ -1123,16 +1129,18 @@ def _build_local_adapter(
 
 
 def _configure_remote_bridge(
-    http_url: str, *, entity: str = "", token: str = "", insecure: bool = False
+    http_url: str, *, entity: str = "", bot_kind: str = "", token: str = "", insecure: bool = False
 ) -> None:
+    _ = bot_kind
     patch: dict[str, Any] = {"kind": "agent-ws"}
     if entity:
         patch["entity"] = entity
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
+    base = http_url.rstrip("/")
     req = urllib.request.Request(
-        f"{http_url.rstrip('/')}/v1/bridge/config",
+        f"{base}/v1/bridge/config",
         data=json.dumps(patch).encode("utf-8"),
         headers=headers,
         method="POST",
@@ -1198,7 +1206,12 @@ async def run_attach_loop(
     if auto_config and sparklive_url.startswith(("http://", "https://")):
         try:
             await asyncio.to_thread(
-                _configure_remote_bridge, sparklive_url, entity=entity, token=token, insecure=insecure
+                _configure_remote_bridge,
+                sparklive_url,
+                entity=entity,
+                bot_kind=bot_kind,
+                token=token,
+                insecure=insecure,
             )
             print(f"[sparklive-attach] configured remote bridge kind=agent-ws on {sparklive_url}", flush=True)
         except Exception as exc:
@@ -1206,11 +1219,55 @@ async def run_attach_loop(
 
     active_task: asyncio.Task[None] | None = None
     active_cancel: asyncio.Event | None = None
+    current_ws_holder: list[_StdlibWebSocket | None] = [None]
+    approval_waiters: dict[str, asyncio.Future[tuple[bool, str]]] = {}
+
+    if hasattr(adapter, "approval_handler") and getattr(adapter, "permission_prompt_stdio", False):
+        src_label = "cowork" if getattr(adapter, "cowork_mode", False) else "claude"
+
+        async def _ws_approval_bridge(
+            tool_name: str,
+            tool_input: dict[str, Any],
+            cancel_ev: asyncio.Event | None,
+        ) -> tuple[bool, str]:
+            ws_now = current_ws_holder[0]
+            if ws_now is None or ws_now.closed:
+                return False, "Disconnected from SparkLive gateway"
+            req_id = f"apr_ws_{uuid.uuid4().hex[:10]}"
+            fut: asyncio.Future[tuple[bool, str]] = asyncio.get_running_loop().create_future()
+            approval_waiters[req_id] = fut
+            try:
+                await ws_now.send_json(
+                    {
+                        "type": "assistant.approval_request",
+                        "request_id": req_id,
+                        "tool_name": tool_name,
+                        "arguments": tool_input,
+                        "source": src_label,
+                    }
+                )
+                wait_tasks: list[asyncio.Task[Any]] = [asyncio.ensure_future(fut)]
+                c_task = asyncio.ensure_future(cancel_ev.wait()) if cancel_ev is not None else None
+                if c_task is not None:
+                    wait_tasks.append(c_task)
+                done, _ = await asyncio.wait(wait_tasks, timeout=92.0, return_when=asyncio.FIRST_COMPLETED)
+                if c_task is not None and not c_task.done():
+                    c_task.cancel()
+                if fut in done:
+                    return fut.result()
+                return False, "Cancelled or timed out waiting for approval"
+            finally:
+                approval_waiters.pop(req_id, None)
+
+        adapter.approval_handler = _ws_approval_bridge
 
     async def _cancel_active() -> None:
         nonlocal active_task, active_cancel
         if active_cancel is not None:
             active_cancel.set()
+        for fut in list(approval_waiters.values()):
+            if not fut.done():
+                fut.set_result((False, "Interrupted by user"))
         await adapter.notify_barge_in()
         if active_task is not None and not active_task.done():
             active_task.cancel()
@@ -1256,6 +1313,8 @@ async def run_attach_loop(
                     await ws.send_json(
                         {"type": "assistant.direct", "turn_id": turn_id, "mood": ev.mood, "gesture": ev.gesture}
                     )
+                elif ev.kind == "action" and ev.meta:
+                    await ws.send_json({"type": "assistant.action", "turn_id": turn_id, "action": ev.meta})
                 elif ev.kind == "error":
                     print(f"\n[Error] {ev.error}", flush=True)
                     await ws.send_json({"type": "assistant.error", "turn_id": turn_id, "error": ev.error})
@@ -1293,7 +1352,16 @@ async def run_attach_loop(
             ws: _StdlibWebSocket | None = None
             try:
                 ws = await _StdlibWebSocket.connect(ws_url, headers=headers, insecure=insecure)
-                await ws.send_json({"type": "agent.hello", "name": agent_name, "adapter": adapter.name})
+                current_ws_holder[0] = ws
+                hello_msg: dict[str, Any] = {
+                    "type": "agent.hello",
+                    "name": agent_name,
+                    "adapter": adapter.name,
+                    "takeover": bool(auto_config),
+                }
+                if entity:
+                    hello_msg["entity"] = entity
+                await ws.send_json(hello_msg)
                 print("[sparklive-attach] connected! Talk to your avatar in the browser or SparkLiveMac.", flush=True)
                 while True:
                     raw = await ws.recv_text()
@@ -1307,6 +1375,11 @@ async def run_attach_loop(
                     if mtype == "user.speech_start":
                         print("\n[Barge-in]", flush=True)
                         await _cancel_active()
+                    elif mtype == "user.approval_response":
+                        rid = str(msg.get("request_id") or "")
+                        fut = approval_waiters.get(rid)
+                        if fut is not None and not fut.done():
+                            fut.set_result((bool(msg.get("allowed")), str(msg.get("reason") or "")))
                     elif mtype == "user.turn":
                         await _cancel_active()
                         turn_id = str(msg.get("turn_id") or "")
@@ -1325,6 +1398,7 @@ async def run_attach_loop(
                 print(f"[sparklive-attach] disconnected ({exc}); reconnecting in 2s...", flush=True)
                 await asyncio.sleep(2.0)
             finally:
+                current_ws_holder[0] = None
                 await _cancel_active()
                 if ws is not None:
                     await ws.close()

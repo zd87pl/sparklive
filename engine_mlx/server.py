@@ -25,6 +25,7 @@ import os
 from pathlib import Path
 import re
 import struct
+import sys
 import threading
 import time
 import uuid
@@ -1438,9 +1439,89 @@ def create_engine_app(engine: AppleSiliconEngine) -> web.Application:
     return app
 
 
+class _EngineResilientStream:
+    """Redirects stdout/stderr to a log file (or `/dev/null`) on revoked PTY (`EIO`) or broken pipe (`EPIPE`)."""
+
+    def __init__(self, stream: Any, fallback_path: Path | None = None, std_fd: int | None = None) -> None:
+        self._stream = stream
+        self._fallback_path = fallback_path
+        self._std_fd = std_fd
+        self._switched = False
+
+    def _activate_fallback(self) -> None:
+        if self._switched:
+            return
+        self._switched = True
+        orig_fd: int | None = None
+        if self._std_fd in (1, 2):
+            try:
+                if self._stream.fileno() == self._std_fd:
+                    orig_fd = self._std_fd
+            except Exception:
+                orig_fd = self._std_fd
+        fh = None
+        if self._fallback_path is not None:
+            try:
+                self._fallback_path.parent.mkdir(parents=True, exist_ok=True)
+                fh = open(self._fallback_path, "a", encoding="utf-8", buffering=1)
+            except OSError:
+                fh = None
+        if fh is None:
+            fh = open(os.devnull, "a", encoding="utf-8")
+        if orig_fd is not None:
+            try:
+                os.dup2(fh.fileno(), orig_fd)
+            except OSError:
+                pass
+        self._stream = fh
+
+    def write(self, data: str) -> int:
+        try:
+            return self._stream.write(data)
+        except OSError:
+            self._activate_fallback()
+            try:
+                return self._stream.write(data)
+            except OSError:
+                return len(data)
+
+    def writelines(self, lines: Any) -> None:
+        for line in lines:
+            self.write(line)
+
+    def flush(self) -> None:
+        try:
+            self._stream.flush()
+        except OSError:
+            self._activate_fallback()
+            try:
+                self._stream.flush()
+            except OSError:
+                pass
+
+    def __getattr__(self, name: str) -> Any:
+        return getattr(self._stream, name)
+
+
+def _install_resilient_stdio(fallback_log_path: Path | None = None) -> None:
+    """Protect `sys.stdout`/`sys.stderr` from revoked controlling PTY (`EIO`), `EPIPE`, and `SIGHUP`."""
+    import signal
+
+    if hasattr(signal, "SIGHUP"):
+        try:
+            signal.signal(signal.SIGHUP, signal.SIG_IGN)
+        except Exception:
+            pass
+    if sys.stdout is not None and not isinstance(sys.stdout, _EngineResilientStream):
+        sys.stdout = _EngineResilientStream(sys.stdout, fallback_path=fallback_log_path, std_fd=1)
+    if sys.stderr is not None and not isinstance(sys.stderr, _EngineResilientStream):
+        sys.stderr = _EngineResilientStream(sys.stderr, fallback_path=fallback_log_path, std_fd=2)
+
+
 def main() -> None:
     repo_root = Path(__file__).resolve().parent.parent
     state_dir = Path(os.environ.get("SPARKLIVE_STATE_DIR") or (repo_root / "state")).resolve()
+    _install_resilient_stdio(state_dir / "logs" / "engine.log")
     default_avatars = state_dir / "avatars"
     default_banks = Path(os.environ.get("SPARKLIVE_BANKS_DIR") or (repo_root / "assets" / "banks")).resolve()
 

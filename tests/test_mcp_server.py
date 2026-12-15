@@ -629,6 +629,155 @@ class McpWsAgentLiveConversationTests(unittest.TestCase):
         self.assertEqual(len(self.harness.spoken_payloads), 1)
         self.assertTrue(self.harness.bridge.agent_ws.connected)
 
+    def test_cowork_avatar_listen_overrides_saved_local_mind_and_restores_after_wait(self) -> None:
+        """Regression test: when `state/minds.json` has `mira` saved with `provider: local` and Co-Pilot enabled,
+        Claude Cowork calling `avatar_listen` / `avatar_converse` must still receive the caller's live turn + screen!"""
+        from bridge.copilot import CopilotRuntime
+        from bridge.memory import MemoryStore
+        from bridge.minds import MindStore
+
+        assert self.harness._loop is not None and self.harness.bridge is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            mind_store = MindStore(state_dir)
+            mind_store.put("mira", {"name": "Mira", "persona": "Warm.", "brain": {"provider": "local"}})
+            mem_store = MemoryStore(state_dir, workspace_dir=REPO_ROOT)
+            try:
+                copilot_rt = CopilotRuntime(state_dir=state_dir, memory=mem_store, default_workspace=REPO_ROOT)
+                copilot_rt.update_config({"enabled": True, "permission_mode": "supervised"})
+                self.harness.bridge.minds = mind_store
+                self.harness.bridge.memory_store = mem_store
+                self.harness.bridge.copilot = copilot_rt
+
+                # Ingest a live screen-share frame so Cowork receives live screen vision
+                asyncio.run_coroutine_threadsafe(
+                    self.harness.bridge.ingest_screen_frame(SAMPLE_JPEG_B64, width=1280, height=800),
+                    self.harness._loop,
+                ).result(timeout=5.0)
+
+                listen_holder: dict[str, Any] = {}
+
+                def _run_listen() -> None:
+                    listen_holder["res"] = mcp_server.call_tool_mcp(
+                        "avatar_listen",
+                        {"timeout_sec": 10.0, "include_camera": True, "entity": "mira"},
+                    )
+
+                t_listen = threading.Thread(target=_run_listen, daemon=True)
+                t_listen.start()
+
+                # Wait until `agent.listening` is active on the gateway
+                deadline = time.monotonic() + 5.0
+                while time.monotonic() < deadline:
+                    if self.harness.bridge.agent_ws.is_actively_listening("mira"):
+                        break
+                    time.sleep(0.02)
+                self.assertTrue(self.harness.bridge.agent_ws.is_actively_listening("mira"))
+
+                turn_fut = self.harness.start_caller_turn("Cowork, can you see my shared screen?", attach_camera=False)
+                t_listen.join(timeout=8.0)
+                self.assertFalse(t_listen.is_alive())
+
+                listen_res = listen_holder["res"]
+                self.assertFalse(listen_res["isError"])
+                self.assertEqual(len(listen_res["content"]), 2)  # text + screen JPEG block
+                self.assertEqual(listen_res["content"][1]["type"], "image")
+                listen_json = json.loads(listen_res["content"][0]["text"])
+                self.assertEqual(listen_json["text"], "Cowork, can you see my shared screen?")
+                self.assertTrue(listen_json["has_camera_snapshot"])
+
+                # Finish the Cowork reply with wait_for_reply=False -> listening lease ends cleanly
+                done_res = mcp_server.call_tool_mcp(
+                    "avatar_converse",
+                    {"text": "I see your shared screen loud and clear!", "wait_for_reply": False},
+                )
+                self.assertFalse(done_res["isError"])
+                bridge_out = turn_fut.result(timeout=8.0)
+                self.assertEqual(bridge_out["reply_text"], "I see your shared screen loud and clear!")
+                self.assertFalse(self.harness.bridge.agent_ws.is_actively_listening("mira"))
+                # Live `/ws/agent` reply also records a `cowork` HUD action card on stage
+                self.assertTrue(
+                    any(a.get("source") == "cowork" and "loud and clear" in a.get("summary", "") for a in copilot_rt.recent_actions),
+                    f"Expected cowork HUD action card in recent_actions, got {list(copilot_rt.recent_actions)!r}",
+                )
+            finally:
+                self.harness.bridge.minds = None
+                self.harness.bridge.memory_store = None
+                self.harness.bridge.copilot = None
+                mem_store.close()
+
+    def test_legacy_mcp_agent_without_explicit_listening_frames_supports_multi_turn_converse(self) -> None:
+        """Regression test: an already-spawned `Claude.app` `mcp_server.py` child process predating `agent.listening`
+        only sends `agent.hello(adapter='mcp-agent')` once and replies via `assistant.turn_end`. Turn 2+ must NOT
+        be hijacked by a saved `local` mind!"""
+        from bridge.minds import MindStore
+
+        assert self.harness._loop is not None and self.harness.bridge is not None
+        with tempfile.TemporaryDirectory() as tmp:
+            state_dir = Path(tmp)
+            mind_store = MindStore(state_dir)
+            mind_store.put("mira", {"name": "Mira", "persona": "Warm.", "brain": {"provider": "local"}})
+            self.harness.bridge.minds = mind_store
+            try:
+                async def _legacy_two_turn() -> tuple[str, str]:
+                    ws_url = mcp_server._http_to_ws_agent_url(self.harness.url, "Legacy Claude Cowork")
+                    hello = {"type": "agent.hello", "name": "Legacy Claude Cowork", "adapter": "mcp-agent", "entity": "mira"}
+                    ws = await mcp_server._McpStdlibWebSocket.connect(ws_url)
+                    try:
+                        await ws.send_json(hello)
+                        await asyncio.sleep(0.05)
+                        # Turn 1
+                        t1_task = asyncio.create_task(self.harness.bridge.run_turn(text="Turn one question"))
+                        raw1 = await asyncio.wait_for(ws.recv_text(), timeout=5.0)
+                        msg1 = json.loads(raw1 or "{}")
+                        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg1["turn_id"], "text": "Legacy reply one."})
+                        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg1["turn_id"]})
+                        r1 = await asyncio.wait_for(t1_task, timeout=5.0)
+
+                        # Legacy `mcp_server.py` `_wait_for_turn_async` sees socket closed after Turn 1 and reconnects
+                        eof = await asyncio.wait_for(ws.recv_text(), timeout=2.0)
+                        self.assertIsNone(eof)
+                        ws = await mcp_server._McpStdlibWebSocket.connect(ws_url)
+                        await ws.send_json(hello)
+                        await asyncio.sleep(0.05)
+
+                        # Turn 2
+                        t2_task = asyncio.create_task(self.harness.bridge.run_turn(text="Turn two follow-up"))
+                        raw2 = await asyncio.wait_for(ws.recv_text(), timeout=5.0)
+                        msg2 = json.loads(raw2 or "{}")
+                        await ws.send_json({"type": "assistant.text_delta", "turn_id": msg2["turn_id"], "text": "Legacy reply two."})
+                        await ws.send_json({"type": "assistant.turn_end", "turn_id": msg2["turn_id"]})
+                        r2 = await asyncio.wait_for(t2_task, timeout=5.0)
+
+                        # When legacy MCP does NOT reconnect (i.e. `wait_for_reply=False` closing turn),
+                        # listening preemption must end immediately so the avatar's configured Mind resumes
+                        # without hanging for 95 seconds.
+                        eof2 = await asyncio.wait_for(ws.recv_text(), timeout=2.0)
+                        self.assertIsNone(eof2)
+                        self.assertFalse(self.harness.bridge.agent_ws.is_actively_listening("mira"))
+
+                        # And if legacy MCP connects again later and caller barges in mid-turn,
+                        # `barge_in()` notifies `agent_ws` (`user.speech_start`) even though `self.adapter` is local!
+                        ws = await mcp_server._McpStdlibWebSocket.connect(ws_url)
+                        await ws.send_json(hello)
+                        await asyncio.sleep(0.05)
+                        t3_task = self.harness.bridge._launch_turn(text="Turn three interrupted")
+                        raw3 = await asyncio.wait_for(ws.recv_text(), timeout=5.0)
+                        self.assertEqual(json.loads(raw3 or "{}").get("type"), "user.turn")
+                        await self.harness.bridge.barge_in(reason="test_interrupt")
+                        raw_bi = await asyncio.wait_for(ws.recv_text(), timeout=2.0)
+                        self.assertEqual(json.loads(raw_bi or "{}").get("type"), "user.speech_start")
+                        await asyncio.wait_for(t3_task, timeout=2.0)
+                        return r1["reply_text"], r2["reply_text"]
+                    finally:
+                        await ws.close()
+
+                rep1, rep2 = asyncio.run_coroutine_threadsafe(_legacy_two_turn(), self.harness._loop).result(timeout=15.0)
+                self.assertEqual(rep1, "Legacy reply one.")
+                self.assertEqual(rep2, "Legacy reply two.")
+            finally:
+                self.harness.bridge.minds = None
+
 
 class McpInstallerTests(unittest.TestCase):
     def test_default_target_paths_resolve_from_dynamic_home(self) -> None:

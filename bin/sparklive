@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import socket
 import subprocess
 import sys
@@ -318,10 +319,112 @@ def _venv_python() -> str:
     return str(venv_py) if venv_py.is_file() else sys.executable
 
 
+def _pid_matches_sparklive(pid: int, needle: str) -> bool:
+    if pid <= 0:
+        return False
+    try:
+        res = subprocess.run(
+            ["ps", "-p", str(pid), "-o", "command="],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return res.returncode == 0 and needle in (res.stdout or "")
+    except Exception:
+        return False
+
+
+def _listening_pids_on_port(port: int) -> list[int]:
+    lsof_bin = shutil.which("lsof") or ("/usr/sbin/lsof" if os.path.isfile("/usr/sbin/lsof") else None)
+    if port <= 0 or lsof_bin is None:
+        return []
+    try:
+        res = subprocess.run(
+            [lsof_bin, "-nP", f"-iTCP:{port}", "-sTCP:LISTEN", "-t"],
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        return [int(x) for x in (res.stdout or "").split() if x.strip().isdigit()]
+    except Exception:
+        return []
+
+
+def _stop_local_daemon(
+    state_dir: Path,
+    *,
+    port: int = 8790,
+    engine_port: int = 8791,
+    quiet: bool = False,
+) -> int:
+    pid_file = state_dir / "local_pids.json"
+    stopped: list[tuple[str, int]] = []
+    seen_pids: set[int] = set()
+    data: dict = {}
+    if pid_file.is_file():
+        try:
+            data = json.loads(pid_file.read_text(encoding="utf-8"))
+        except Exception:
+            data = {}
+    candidates: list[tuple[str, int, str]] = [
+        ("gateway", int(data.get("gateway_pid") or 0), "webrtc_gateway.py"),
+        ("engine", int(data.get("engine_pid") or 0), "engine_mlx"),
+    ]
+    for p in _listening_pids_on_port(int(data.get("port") or port)):
+        candidates.append(("gateway", p, "webrtc_gateway.py"))
+    for p in _listening_pids_on_port(int(data.get("engine_port") or engine_port)):
+        candidates.append(("engine", p, "engine_mlx"))
+
+    for label, pid, needle in candidates:
+        if pid <= 0 or pid in seen_pids:
+            continue
+        if _pid_matches_sparklive(pid, needle):
+            seen_pids.add(pid)
+            try:
+                os.kill(pid, signal.SIGTERM)
+                stopped.append((label, pid))
+            except ProcessLookupError:
+                pass
+    deadline = time.monotonic() + 5.0
+    for _label, pid in stopped:
+        while time.monotonic() < deadline:
+            try:
+                os.kill(pid, 0)
+                time.sleep(0.1)
+            except ProcessLookupError:
+                break
+        else:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+    pid_file.unlink(missing_ok=True)
+    if not quiet:
+        if stopped:
+            summary = ", ".join(f"{lbl}={pid}" for lbl, pid in stopped)
+            print(f"[sparklive] stopped detached local stack ({summary}).", flush=True)
+        else:
+            print("[sparklive] no detached local stack found.", flush=True)
+    return 0
+
+
+def _port_is_bound(host: str, port: int) -> bool:
+    if port <= 0:
+        return False
+    probe_host = "127.0.0.1" if host in ("", "0.0.0.0", "::") else host
+    try:
+        with socket.create_connection((probe_host, port), timeout=0.25):
+            return True
+    except OSError:
+        return False
+
+
 def cmd_local(args: argparse.Namespace) -> int:
     """Run SparkLive natively on Apple Silicon (MLX engine + WebRTC gateway, no Docker)."""
     py = _venv_python()
     state_dir = Path(args.state_dir or os.environ.get("SPARKLIVE_STATE_DIR") or (REPO_ROOT / "state")).resolve()
+    if getattr(args, "stop", False):
+        return _stop_local_daemon(state_dir, port=args.port, engine_port=args.engine_port)
     avatars_dir = state_dir / "avatars"
     assets_dir = Path(os.environ.get("SPARKLIVE_ASSETS_DIR") or (REPO_ROOT / "assets")).resolve()
     banks_dir = assets_dir / "banks"
@@ -397,6 +500,31 @@ def cmd_local(args: argparse.Namespace) -> int:
     if getattr(args, "thinking", False):
         env["SPARKLIVE_THINKER_THINKING"] = "1"
 
+    is_daemon = bool(getattr(args, "daemon", False))
+    logs_dir = state_dir / "logs"
+    engine_log_path = logs_dir / "engine.log"
+    gateway_log_path = logs_dir / "gateway.log"
+    engine_log_fh = None
+    gateway_log_fh = None
+    if is_daemon:
+        _stop_local_daemon(state_dir, port=args.port, engine_port=args.engine_port, quiet=True)
+        logs_dir.mkdir(parents=True, exist_ok=True)
+        engine_log_fh = open(engine_log_path, "a", encoding="utf-8")
+        gateway_log_fh = open(gateway_log_path, "a", encoding="utf-8")
+
+    for check_port, label in ((args.engine_port, "engine"), (args.port, "gateway")):
+        if _port_is_bound("127.0.0.1", check_port):
+            if engine_log_fh:
+                engine_log_fh.close()
+            if gateway_log_fh:
+                gateway_log_fh.close()
+            print(
+                f"error: TCP port :{check_port} ({label}) is already in use by another process. "
+                f"Stop it or pass --{'engine-port' if label == 'engine' else 'port'}.",
+                file=sys.stderr,
+            )
+            return 1
+
     print(
         f"[sparklive] starting native Apple Silicon neural engine on http://127.0.0.1:{args.engine_port} "
         f"(preloading Starter Pack, mlx-audio TTS, parakeet-mlx STT, LocalMLXMind, and FlashHead-Lite MLX)...",
@@ -404,25 +532,67 @@ def cmd_local(args: argparse.Namespace) -> int:
     )
     if llm_url:
         print(f"[sparklive] attached external LLM: {llm_url} (model={llm_model or 'default'})", flush=True)
-    engine_proc = subprocess.Popen(engine_cmd, cwd=str(REPO_ROOT), env=env)
+    if is_daemon:
+        engine_proc = subprocess.Popen(
+            engine_cmd,
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=engine_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    else:
+        engine_proc = subprocess.Popen(engine_cmd, cwd=str(REPO_ROOT), env=env)
 
     # Wait for engine preloading and /health readiness before launching gateway
     engine_health: dict = {}
+    engine_ready = False
     deadline = time.monotonic() + 180.0
     while time.monotonic() < deadline:
         if engine_proc.poll() is not None:
+            if engine_log_fh:
+                engine_log_fh.close()
+            if gateway_log_fh:
+                gateway_log_fh.close()
             return int(engine_proc.returncode or 1)
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{args.engine_port}/health", timeout=1.5) as r:
                 if r.status == 200:
-                    engine_health = json.loads(r.read().decode("utf-8"))
-                    break
+                    cand_health = json.loads(r.read().decode("utf-8"))
+                    time.sleep(0.1)
+                    if engine_proc.poll() is None:
+                        engine_health = cand_health
+                        engine_ready = True
+                        break
         except Exception:
             time.sleep(0.25)
 
-    print(f"[sparklive] starting WebRTC/WS media gateway on http://localhost:{args.port}...", flush=True)
-    gateway_proc = subprocess.Popen(gateway_cmd, cwd=str(REPO_ROOT), env=env)
+    if is_daemon and not engine_ready:
+        if engine_proc.poll() is None:
+            engine_proc.terminate()
+        if engine_log_fh:
+            engine_log_fh.close()
+        if gateway_log_fh:
+            gateway_log_fh.close()
+        print(f"error: engine did not become healthy within 180s (see {engine_log_path})", file=sys.stderr)
+        return 1
 
+    print(f"[sparklive] starting WebRTC/WS media gateway on http://localhost:{args.port}...", flush=True)
+    if is_daemon:
+        gateway_proc = subprocess.Popen(
+            gateway_cmd,
+            cwd=str(REPO_ROOT),
+            env=env,
+            stdin=subprocess.DEVNULL,
+            stdout=gateway_log_fh,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    else:
+        gateway_proc = subprocess.Popen(gateway_cmd, cwd=str(REPO_ROOT), env=env)
+
+    gw_ready = False
     gw_deadline = time.monotonic() + 15.0
     while time.monotonic() < gw_deadline:
         if gateway_proc.poll() is not None:
@@ -430,14 +600,53 @@ def cmd_local(args: argparse.Namespace) -> int:
         try:
             with urllib.request.urlopen(f"http://127.0.0.1:{args.port}/health", timeout=1.5) as r:
                 if r.status == 200:
-                    break
+                    time.sleep(0.1)
+                    if gateway_proc.poll() is None:
+                        gw_ready = True
+                        break
         except Exception:
             time.sleep(0.2)
+
+    if is_daemon:
+        if engine_log_fh:
+            engine_log_fh.close()
+        if gateway_log_fh:
+            gateway_log_fh.close()
+        if not gw_ready or gateway_proc.poll() is not None:
+            for proc in (gateway_proc, engine_proc):
+                if proc.poll() is None:
+                    proc.terminate()
+            print(f"error: gateway did not become healthy on :{args.port} (see {gateway_log_path})", file=sys.stderr)
+            return 1
+        pid_file = state_dir / "local_pids.json"
+        pid_file.write_text(
+            json.dumps(
+                {
+                    "engine_pid": engine_proc.pid,
+                    "gateway_pid": gateway_proc.pid,
+                    "engine_port": args.engine_port,
+                    "port": args.port,
+                    "started_at": time.time(),
+                    "engine_log": str(engine_log_path),
+                    "gateway_log": str(gateway_log_path),
+                },
+                indent=2,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
 
     hears_audio = bool((engine_health.get("capabilities") or {}).get("llm_hears_audio"))
     mind_label = llm_url or engine_health.get("llm_model") or "LocalMLXMind"
     if hears_audio:
         mind_label = f"{mind_label} (hears raw voice audio)"
+    stop_hint = "  Stop detached:   ./bin/sparklive local --stop" if is_daemon else "  Press Ctrl+C to stop."
+    log_hint = (
+        f"  Detached PIDs:   engine={engine_proc.pid} (:{args.engine_port}), gateway={gateway_proc.pid} (:{args.port})\n"
+        f"  Logs:            {logs_dir}\n"
+        if is_daemon
+        else ""
+    )
     print(
         f"\nSparkLive Native (Apple Silicon) is live!\n"
         f"  Open in browser: http://localhost:{args.port}\n"
@@ -446,9 +655,13 @@ def cmd_local(args: argparse.Namespace) -> int:
         f"  Voice / Ears:    {engine_health.get('tts_backend', 'mlx-audio')} / "
         f"parakeet-mlx (loaded={engine_health.get('stt_loaded', True)})\n"
         f"  Video / Mind:    {engine_health.get('video_backend', 'flashhead-mlx')} / {mind_label}\n"
-        f"  Press Ctrl+C to stop.\n",
+        f"{log_hint}"
+        f"{stop_hint}\n",
         flush=True,
     )
+
+    if is_daemon:
+        return 0
 
     try:
         while True:
@@ -799,7 +1012,7 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_br = sub.add_parser("bridge", help="Inspect or switch the live Voice-Call Bridge bot backend")
     p_br.add_argument("--url", default="http://127.0.0.1:8790")
-    p_br.add_argument("--kind", choices=["local-glitter", "openai", "anthropic", "fish-thinker", "claude-code", "codex", "agent-ws", "echo"])
+    p_br.add_argument("--kind", choices=["local-glitter", "openai", "anthropic", "fish-thinker", "claude-code", "cowork", "codex", "agent-ws", "echo"])
     p_br.add_argument("--base-url", default="")
     p_br.add_argument("--model", default="")
     p_br.add_argument("--api-key", default="")
@@ -847,6 +1060,8 @@ def build_parser() -> argparse.ArgumentParser:
     p_loc.add_argument("--bot-url", default="")
     p_loc.add_argument("--bot-model", default="")
     p_loc.add_argument("--no-preload", action="store_true")
+    p_loc.add_argument("--daemon", "-d", action="store_true", help="Detach engine and gateway in background with logs in state/logs/")
+    p_loc.add_argument("--stop", action="store_true", help="Stop a running detached local stack")
     p_loc.add_argument("--dry-run", action="store_true")
     p_loc.set_defaults(func=cmd_local)
 
@@ -873,12 +1088,14 @@ def build_parser() -> argparse.ArgumentParser:
 
     p_at = sub.add_parser(
         "attach",
-        help="Bridge a local or cloud bot (claude, codex, grok, antigravity, gemini, openai/hermes/ollama/neon) into a SparkLive server (zero pip deps)",
+        help="Bridge a local or cloud bot (claude, cowork, codex, grok, antigravity, gemini, openai/hermes/ollama/neon) into a SparkLive server (zero pip deps)",
     )
     p_at.add_argument(
         "bot",
         choices=[
             "claude",
+            "cowork",
+            "coworker",
             "codex",
             "grok",
             "xai",

@@ -45,7 +45,13 @@ AGENT_TEST_SECONDS = 60.0  # an agent with many tools can take a while over its 
 
 # Agents of your own. `attach` is the bot `sparklive attach` is given; the id is the name it reports back.
 _ATTACHED_AGENTS: tuple[tuple[str, str, str, str], ...] = (
-    ("claude-code", "Claude Code", "claude", ""),
+    (
+        "claude-code",
+        "Claude Code",
+        "claude",
+        "Attach Claude Code or Claude Cowork (`./bin/sparklive attach cowork`) with live screen-share vision, "
+        "workspace + Cowork files, and voice/click permission gating.",
+    ),
     ("codex", "Codex", "codex", ""),
     ("antigravity", "Google Antigravity", "antigravity", ""),
     ("hermes", "Hermes Agent", "hermes", ""),
@@ -53,7 +59,7 @@ _ATTACHED_AGENTS: tuple[tuple[str, str, str, str], ...] = (
         "mcp-agent",
         "Claude Desktop / MCP Live",
         "mcp",
-        "Claude Desktop or Google Antigravity connected via SparkLive's MCP server "
+        "Claude Desktop, Claude Cowork, or Google Antigravity connected via SparkLive's MCP server "
         "(./bin/sparklive mcp --install all) can speak, gesture, show overlays, and listen to live voice turns.",
     ),
 )

@@ -410,6 +410,7 @@ class CopilotStore:
             "always_allow_tools": [],
             "auto_remember": True,
             "stage_project_diffs": False,
+            "cowork_enabled": False,
             "setup_completed": False,
             "max_steps": 6,
         }
@@ -464,6 +465,7 @@ class CopilotStore:
             "builtin_memory",
             "auto_remember",
             "stage_project_diffs",
+            "cowork_enabled",
             "setup_completed",
         ):
             if flag in patch:
@@ -1418,10 +1420,85 @@ class CopilotRuntime:
         self._active_tool_tasks: set[asyncio.Task[Any]] = set()
         self.recent_actions: deque[dict[str, Any]] = deque(maxlen=30)
         self._http: aiohttp.ClientSession | None = None
+        self._cowork_adapter: Any = None
+        self._cowork_adapter_key: tuple[str, str] | None = None
 
     @property
     def enabled(self) -> bool:
         return bool(self.store.config.get("enabled", False))
+
+    @property
+    def cowork_enabled(self) -> bool:
+        return bool(self.store.config.get("cowork_enabled", False))
+
+    def cowork_environment_info(self) -> dict[str, Any]:
+        from .adapters import discover_cowork_user_files_dir, resolve_claude_binary
+
+        ws = self.store.workspace_path()
+        home = self.memory.home_dir
+        bin_path = resolve_claude_binary(prefer_desktop_cowork=True)
+        bin_exists = bool(
+            bin_path
+            and (os.path.isfile(bin_path) and os.access(bin_path, os.X_OK) or shutil.which(bin_path))
+        )
+        is_desktop_engine = "claude-code-fixed" in str(bin_path) or "Claude" in str(bin_path)
+        user_files = discover_cowork_user_files_dir(home=home)
+        return {
+            "available": bin_exists,
+            "active": bool(self.enabled and self.cowork_enabled and bin_exists),
+            "desktop_engine": bool(bin_exists and is_desktop_engine),
+            "binary_display": scrub_local_paths(str(bin_path), home=home, workspace=ws) if bin_exists else "",
+            "user_files_display": scrub_local_paths(user_files, home=home, workspace=ws) if user_files else "",
+        }
+
+    async def _close_cowork_adapter(self) -> None:
+        ad, self._cowork_adapter = self._cowork_adapter, None
+        self._cowork_adapter_key = None
+        if ad is not None:
+            try:
+                await ad.close()
+            except Exception:
+                pass
+
+    async def notify_cowork_barge_in(self) -> None:
+        if self._cowork_adapter is not None:
+            try:
+                await self._cowork_adapter.notify_barge_in()
+            except Exception:
+                pass
+
+    def get_cowork_adapter(self, system_prompt: str) -> Any:
+        from .adapters import ClaudeCodeAdapter
+
+        ws_str = str(self.store.workspace_path())
+        key = (ws_str, system_prompt)
+        if self._cowork_adapter is not None and self._cowork_adapter_key == key:
+            return self._cowork_adapter
+        if self._cowork_adapter is not None:
+            old = self._cowork_adapter
+            self._cowork_adapter = None
+            try:
+                asyncio.get_running_loop().create_task(old.close())
+            except RuntimeError:
+                pass
+
+        async def _gate(tool_name: str, tool_input: dict[str, Any], cancel_ev: asyncio.Event | None) -> tuple[bool, str]:
+            return await self.request_external_approval(
+                tool_name,
+                tool_input,
+                source="cowork",
+                cancel_event=cancel_ev,
+            )
+
+        self._cowork_adapter = ClaudeCodeAdapter(
+            cwd=ws_str,
+            system_prompt=system_prompt,
+            cowork_mode=True,
+            permission_prompt_stdio=True,
+            approval_handler=_gate,
+        )
+        self._cowork_adapter_key = key
+        return self._cowork_adapter
 
     def has_pending_approval(self) -> bool:
         return any(not p.future.done() for p in self._pending_approvals.values())
@@ -1436,6 +1513,7 @@ class CopilotRuntime:
 
     async def close(self) -> None:
         self.cancel_all_approvals(reason="shutdown")
+        await self._close_cowork_adapter()
         await self.mcp_hub.close()
         if self._http is not None and not self._http.closed:
             await self._http.close()
@@ -1528,6 +1606,7 @@ class CopilotRuntime:
             if not ev.is_set():
                 ev.set()
         aborted_tools += self.builtin.abort_active_commands()
+        await self.notify_cowork_barge_in()
         for task in list(self._active_tool_tasks):
             if not task.done():
                 task.cancel()
@@ -1631,6 +1710,212 @@ class CopilotRuntime:
         self._append_audit("stage_overlay_clear", cleared=cleared)
         return {"ok": True, "cleared": cleared, "fade_ms": fade}
 
+    async def record_external_action(self, action: dict[str, Any]) -> dict[str, Any]:
+        """Scrub, store in `recent_actions`, and broadcast a HUD card from an attached Cowork / MCP agent."""
+        ws_for_scrub = self.store.workspace_path()
+        aid = str(action.get("id") or f"ext_{uuid.uuid4().hex[:10]}")
+        safe_card: dict[str, Any] = {
+            "id": aid,
+            "tool_name": str(action.get("tool_name") or "cowork_tool")[:80],
+            "source": str(action.get("source") or "cowork")[:32],
+            "risk": str(action.get("risk") or "read")[:16],
+            "headline": scrub_local_paths(
+                redact_secrets(str(action.get("headline") or action.get("tool_name") or "Cowork")),
+                home=self.memory.home_dir,
+                workspace=ws_for_scrub,
+            )[:120],
+            "status": str(action.get("status") or "ok")[:20],
+            "summary": scrub_local_paths(
+                redact_secrets(str(action.get("summary") or "")),
+                home=self.memory.home_dir,
+                workspace=ws_for_scrub,
+            )[:160],
+            "detail": scrub_local_paths(
+                _compress_text(str(action.get("detail") or ""), max_chars=2100),
+                home=self.memory.home_dir,
+                workspace=ws_for_scrub,
+            ),
+            "at": float(action.get("at") or time.time()),
+        }
+        replaced = False
+        for idx, prev in enumerate(self.recent_actions):
+            if prev.get("id") == aid:
+                self.recent_actions[idx] = safe_card
+                replaced = True
+                break
+        if not replaced:
+            self.recent_actions.appendleft(safe_card)
+        await self._broadcast({"type": "copilot.action", "action": safe_card})
+        if (
+            safe_card["status"] == "ok"
+            and bool(self.store.config.get("stage_project_diffs", False))
+            and ("--- " in safe_card["detail"] or "@@ " in safe_card["detail"])
+        ):
+            try:
+                await self.project_to_stage(safe_card, duration_sec=12.0)
+            except Exception:
+                pass
+        return safe_card
+
+    async def request_external_approval(
+        self,
+        tool_name: str,
+        arguments: dict[str, Any] | None = None,
+        *,
+        source: str = "cowork",
+        cancel_event: asyncio.Event | None = None,
+        approval_timeout: float = 90.0,
+    ) -> tuple[bool, str]:
+        """Gate an attached Cowork / external agent tool request through SparkLive's voice + 1-click UI gate."""
+        args = dict(arguments or {})
+        raw_name = str(tool_name or "tool").strip()
+        low = raw_name.lower()
+        ws_for_scrub = self.store.workspace_path()
+
+        if low in ("read", "glob", "grep", "ls", "websearch", "webfetch", "todoread", "todowrite"):
+            risk = "read"
+            fn_equiv = "workspace_read_file"
+        elif low in ("bash", "shell", "terminal"):
+            risk = "exec"
+            fn_equiv = "workspace_run_command"
+        elif low in ("edit", "write", "multiedit", "notebookedit"):
+            risk = "write"
+            fn_equiv = "workspace_write_file"
+        else:
+            from .mcp_client import classify_mcp_tool_risk
+
+            risk = classify_mcp_tool_risk({"name": raw_name})
+            fn_equiv = f"ext__{source}__{raw_name}"
+
+        # Map common Claude Cowork / Claude Code arguments onto hazard/intent helpers
+        norm_args = dict(args)
+        if fn_equiv == "workspace_run_command" and "command" not in norm_args and args.get("cmd"):
+            norm_args["command"] = args["cmd"]
+        if fn_equiv in ("workspace_read_file", "workspace_write_file") and "path" not in norm_args:
+            if args.get("file_path"):
+                norm_args["path"] = scrub_local_paths(
+                    str(args["file_path"]), home=self.memory.home_dir, workspace=ws_for_scrub
+                )
+
+        meta: dict[str, Any] = {
+            "fn_name": fn_equiv if fn_equiv.startswith("workspace_") else f"ext__{source}__{raw_name}",
+            "tool_name": raw_name,
+            "server_name": source,
+            "source": source,
+            "risk": risk,
+        }
+        # Preserve distinct per-tool session allow key for external tools
+        allow_key = f"{source}:{raw_name}"
+        check_meta = {**meta, "fn_name": fn_equiv if fn_equiv == "workspace_run_command" else allow_key}
+        high_hazard, hazard_reason = check_command_hazard(fn_equiv, norm_args)
+        if high_hazard:
+            needs_gate, gate_reason = True, f"High-impact action ({hazard_reason}) always requires confirmation."
+        elif allow_key in set(self.store.config.get("always_allow_tools") or []) or allow_key in self.session_allow_tools:
+            needs_gate, gate_reason = False, ""
+        else:
+            needs_gate, high_hazard, gate_reason = self.check_permission(check_meta, norm_args)
+
+        if not needs_gate:
+            return True, "auto_allowed"
+
+        headline, preview, spoken_q = summarize_tool_intent(
+            meta if not fn_equiv.startswith("workspace_") else {**meta, "fn_name": fn_equiv},
+            norm_args,
+        )
+        headline = scrub_local_paths(redact_secrets(headline), home=self.memory.home_dir, workspace=ws_for_scrub)
+        preview = scrub_local_paths(redact_secrets(preview), home=self.memory.home_dir, workspace=ws_for_scrub)
+
+        eff_cancel = cancel_event if cancel_event is not None else asyncio.Event()
+        self._active_cancel_events.add(eff_cancel)
+        loop = asyncio.get_running_loop()
+        fut: asyncio.Future[str] = loop.create_future()
+        approval = PendingApproval(
+            approval_id=f"apr_{uuid.uuid4().hex[:10]}",
+            tool_name=allow_key,
+            source=source,
+            risk=risk,
+            high_hazard=high_hazard,
+            hazard_reason=gate_reason,
+            headline=headline,
+            preview=preview,
+            spoken_question=spoken_q,
+            arguments=norm_args,
+            created_at=time.time(),
+            future=fut,
+        )
+        self._pending_approvals[approval.approval_id] = approval
+        self._append_audit(
+            "approval_requested",
+            approval_id=approval.approval_id,
+            tool_name=raw_name,
+            source=source,
+            risk=risk,
+            high_hazard=high_hazard,
+            reason=gate_reason,
+            headline=headline,
+            arguments=norm_args,
+        )
+        await self._broadcast({"type": "copilot.approval_needed", "approval": approval.public()})
+        if self._speak_prompt_fn is not None and not eff_cancel.is_set():
+            try:
+                sp = self._speak_prompt_fn(spoken_q)
+                if asyncio.iscoroutine(sp):
+                    await sp
+            except Exception:
+                pass
+
+        decision = "deny"
+        try:
+            wait_tasks = [asyncio.ensure_future(fut)]
+            cancel_waiter = asyncio.ensure_future(eff_cancel.wait())
+            wait_tasks.append(cancel_waiter)
+            done, _ = await asyncio.wait(wait_tasks, timeout=approval_timeout, return_when=asyncio.FIRST_COMPLETED)
+            if not cancel_waiter.done():
+                cancel_waiter.cancel()
+            if fut in done:
+                decision = fut.result()
+            elif eff_cancel.is_set():
+                decision = "cancel"
+            else:
+                decision = "timeout"
+        finally:
+            self._active_cancel_events.discard(eff_cancel)
+            self._pending_approvals.pop(approval.approval_id, None)
+            self._append_audit(
+                "approval_resolved",
+                approval_id=approval.approval_id,
+                tool_name=raw_name,
+                source=source,
+                decision=decision,
+            )
+            await self._broadcast(
+                {
+                    "type": "copilot.approval_resolved",
+                    "approval_id": approval.approval_id,
+                    "decision": decision,
+                }
+            )
+
+        if decision in ("allow_once", "allow_session", "allow_always"):
+            return True, decision
+        why = (
+            "Permission timed out."
+            if decision == "timeout"
+            else ("Cancelled by user interrupt." if decision == "cancel" else "User denied permission for this action.")
+        )
+        await self.record_external_action(
+            {
+                "tool_name": raw_name,
+                "source": source,
+                "risk": risk,
+                "headline": headline,
+                "status": "cancelled" if decision == "cancel" else "denied",
+                "summary": "Timed out" if decision == "timeout" else ("Cancelled" if decision == "cancel" else "Denied"),
+                "detail": why,
+            }
+        )
+        return False, why
+
     def resolve_approval(self, approval_id: str, decision: str) -> dict[str, Any] | None:
         """Resolve a pending approval (`'allow_once'`, `'allow_session'`, `'allow_always'`, `'deny'`)."""
         clean_dec = str(decision or "").strip().lower()
@@ -1650,11 +1935,25 @@ class CopilotRuntime:
         return pending.public()
 
     def update_config(self, patch: dict[str, Any]) -> dict[str, Any]:
+        prev_ws = str(self.store.workspace_path())
+        prev_cw = bool(self.store.config.get("cowork_enabled", False))
         updated = self.store.update(patch)
         self.memory.workspace_dir = self.store.workspace_path()
+        if self._cowork_adapter is not None and (
+            not updated.get("enabled")
+            or not updated.get("cowork_enabled")
+            or str(self.store.workspace_path()) != prev_ws
+            or (prev_cw and not updated.get("cowork_enabled"))
+        ):
+            try:
+                asyncio.get_running_loop().create_task(self._close_cowork_adapter())
+            except RuntimeError:
+                self._cowork_adapter = None
+                self._cowork_adapter_key = None
         self._append_audit(
             "config_updated",
             enabled=bool(updated.get("enabled")),
+            cowork_enabled=bool(updated.get("cowork_enabled")),
             permission_mode=str(updated.get("permission_mode") or "supervised"),
             workspace=str(updated.get("workspace_display") or ""),
             patched_keys=sorted(str(k) for k in patch.keys()),
@@ -2693,6 +2992,7 @@ class CopilotRuntime:
                 "memory_gb": mlx.get("memory_gb", 0),
                 "screen_active": bool(screen.get("screen_active")),
                 "camera_active": bool(screen.get("camera_active")),
+                "cowork": self.cowork_environment_info(),
             },
             "tools": [
                 {
@@ -2871,6 +3171,7 @@ def mount_copilot_routes(
             "builtin_memory",
             "auto_remember",
             "stage_project_diffs",
+            "cowork_enabled",
         ):
             if key in body:
                 cfg_patch[key] = body[key]
