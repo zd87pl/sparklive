@@ -3,14 +3,18 @@
 """Zero-dependency laptop-to-SparkLive bot bridge (`sparklive attach`).
 
 Runs on your Mac / Linux laptop (with ZERO `pip install` needed!) and bridges your
-local Claude Code, Codex CLI, or any local/remote OpenAI/Anthropic-compatible bot
-(Hermes, OpenClaw, Ollama, vLLM, etc.) into a remote SparkLive server's `/ws/agent`
-bidirectional WebSocket with streaming tokens and instant barge-in cancellation.
+local Claude Code, Codex CLI, Google Antigravity, xAI Grok, Google Gemini, Hermes,
+or any local/remote OpenAI/Anthropic-compatible bot (OpenClaw, Ollama, vLLM, etc.)
+into a remote SparkLive server's `/ws/agent` bidirectional WebSocket with streaming
+tokens, `<think>` suppression, webcam snapshots, and instant barge-in cancellation.
 
 Examples:
-    ./bin/sparklive attach --url https://my-spark.ts.net:8790 claude
-    ./bin/sparklive attach --url https://my-spark.ts.net:8790 codex
-    ./bin/sparklive attach --url https://my-spark.ts.net:8790 openai \\
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 claude
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 codex
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 grok --live-search
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 antigravity --live-search
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 hermes
+    ./bin/sparklive attach --url https://my-spark.example.net:8790 openai \\
         --bot-url http://127.0.0.1:11434/v1 --model qwen3
 """
 
@@ -18,42 +22,191 @@ from __future__ import annotations
 
 import asyncio
 import base64
+from dataclasses import dataclass, field
 import hashlib
+import importlib.util
 import json
 import os
 from pathlib import Path
+import re
 import shlex
+import shutil
 import ssl
 import struct
 import sys
 import threading
+import urllib.error
 import urllib.parse
 import urllib.request
 from typing import Any, AsyncIterator
 
 try:
     from .adapters import (
+        AnthropicSSEAdapter,
         BotAdapter,
         BotEvent,
         ClaudeCodeAdapter,
         CodexAdapter,
         DEFAULT_VOICE_SYSTEM_PROMPT,
         EchoAdapter,
-        OpenAISSEAdapter,
-        AnthropicSSEAdapter,
     )
 except ImportError:
-    sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
-    from bridge.adapters import (
-        BotAdapter,
-        BotEvent,
-        ClaudeCodeAdapter,
-        CodexAdapter,
-        DEFAULT_VOICE_SYSTEM_PROMPT,
-        EchoAdapter,
-        OpenAISSEAdapter,
-        AnthropicSSEAdapter,
-    )
+    try:
+        sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+        from bridge.adapters import (
+            AnthropicSSEAdapter,
+            BotAdapter,
+            BotEvent,
+            ClaudeCodeAdapter,
+            CodexAdapter,
+            DEFAULT_VOICE_SYSTEM_PROMPT,
+            EchoAdapter,
+        )
+    except ImportError:  # pragma: no cover - standalone single-file fallback
+        DEFAULT_VOICE_SYSTEM_PROMPT = (
+            "You are speaking live face-to-face in a real-time voice and video conversation. "
+            "Keep replies natural, warm, concise, and spoken (usually 1-3 short sentences, no markdown, "
+            "bullet lists, or code blocks unless asked)."
+        )
+
+        @dataclass
+        class BotEvent:  # type: ignore[no-redef]
+            kind: str
+            text: str = ""
+            tone: str = ""
+            mood: str = ""
+            gesture: str = ""
+            image_b64: str = ""
+            caption: str = ""
+            error: str = ""
+            meta: dict[str, Any] = field(default_factory=dict)
+
+        class BotAdapter:  # type: ignore[no-redef]
+            name: str = "base"
+            hears_audio: bool = False
+
+            async def stream_turn(
+                self,
+                user_text: str,
+                *,
+                system_hint: str = "",
+                history: list[dict[str, str]] | None = None,
+                snapshot_b64: str | None = None,
+                cancel_event: asyncio.Event | None = None,
+            ) -> AsyncIterator[BotEvent]:
+                raise NotImplementedError
+                yield
+
+            async def notify_barge_in(self) -> None:
+                return None
+
+            async def close(self) -> None:
+                return None
+
+        class EchoAdapter(BotAdapter):  # type: ignore[no-redef]
+            name = "echo"
+
+            async def stream_turn(
+                self,
+                user_text: str,
+                *,
+                system_hint: str = "",
+                history: list[dict[str, str]] | None = None,
+                snapshot_b64: str | None = None,
+                cancel_event: asyncio.Event | None = None,
+            ) -> AsyncIterator[BotEvent]:
+                for tok in f"I heard you say: {user_text}".split(" "):
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    yield BotEvent(kind="text_delta", text=tok + " ")
+                    await asyncio.sleep(0.01)
+                yield BotEvent(kind="turn_end")
+
+        AnthropicSSEAdapter = None  # type: ignore[assignment,misc]
+        ClaudeCodeAdapter = None  # type: ignore[assignment,misc]
+        CodexAdapter = None  # type: ignore[assignment,misc]
+
+
+def _env_truthy(name: str, *, default: bool = False) -> bool:
+    raw = os.environ.get(name, "").strip().lower()
+    if not raw:
+        return default
+    return raw not in ("0", "false", "no", "off")
+
+
+def _extract_image_data(snapshot_b64: str) -> tuple[str, str]:
+    """Normalize a raw base64 string or `data:image/...;base64,...` URL into `(mime_type, raw_b64)`."""
+    snap = snapshot_b64.strip()
+    if snap.startswith("data:") and "," in snap:
+        header, b64 = snap.split(",", 1)
+        mime = header[5:].split(";", 1)[0].strip() or "image/jpeg"
+        return mime, b64.strip()
+    return "image/jpeg", snap
+
+
+def _as_data_url(snapshot_b64: str) -> str:
+    mime, raw = _extract_image_data(snapshot_b64)
+    return f"data:{mime};base64,{raw}"
+
+
+class _ThinkBlockFilter:
+    """Streaming filter that suppresses `<think>...</think>` and `<tool_call>...</tool_call>` blocks.
+
+    Passes normal spoken text immediately while holding back only a trailing prefix that could be the
+    opening or closing of a hidden reasoning/tool block split across token chunks.
+    """
+
+    _BLOCKS = (("<think>", "</think>"), ("<tool_call>", "</tool_call>"))
+
+    def __init__(self) -> None:
+        self._buf = ""
+        self._closer = ""
+        self._trim = False
+
+    def push(self, piece: str) -> str:
+        if not piece:
+            return ""
+        self._buf += piece
+        out: list[str] = []
+        while self._buf:
+            if self._closer:
+                end = self._buf.find(self._closer)
+                if end < 0:
+                    keep = len(self._closer) - 1
+                    self._buf = self._buf[-keep:] if keep > 0 else ""
+                    break
+                self._buf = self._buf[end + len(self._closer) :]
+                self._closer = ""
+                self._trim = True
+                continue
+            if self._trim:
+                self._buf = self._buf.lstrip()
+                if not self._buf:
+                    break
+                self._trim = False
+            lt = self._buf.find("<")
+            if lt < 0:
+                out.append(self._buf)
+                self._buf = ""
+                break
+            if lt > 0:
+                out.append(self._buf[:lt])
+                self._buf = self._buf[lt:]
+            opened = next((pair for pair in self._BLOCKS if self._buf.startswith(pair[0])), None)
+            if opened:
+                self._buf = self._buf[len(opened[0]) :]
+                self._closer = opened[1]
+            elif any(open_tag.startswith(self._buf) for open_tag, _ in self._BLOCKS):
+                break
+            else:
+                out.append("<")
+                self._buf = self._buf[1:]
+        return "".join(out)
+
+    def flush(self) -> str:
+        tail = "" if self._closer else self._buf
+        self._buf = ""
+        return tail
 
 
 class _StdlibOpenAISSEAdapter(BotAdapter):
@@ -70,6 +223,10 @@ class _StdlibOpenAISSEAdapter(BotAdapter):
         system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
         temperature: float = 0.7,
         max_tokens: int = 256,
+        extra_body: dict[str, Any] | None = None,
+        extra_headers: dict[str, str] | None = None,
+        adapter_name: str = "openai-sse-stdlib",
+        insecure: bool = False,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.model = model
@@ -77,13 +234,59 @@ class _StdlibOpenAISSEAdapter(BotAdapter):
         self.system_prompt = system_prompt
         self.temperature = temperature
         self.max_tokens = max_tokens
+        self.extra_body = dict(extra_body) if extra_body else None
+        self.extra_headers = dict(extra_headers or {})
+        self.name = adapter_name
+        self.insecure = insecure
 
     def _endpoint(self) -> str:
         if self.base_url.endswith("/chat/completions"):
             return self.base_url
-        if self.base_url.endswith("/v1"):
+        if self.base_url.endswith(("/v1", "/openai")):
             return f"{self.base_url}/chat/completions"
         return f"{self.base_url}/v1/chat/completions"
+
+    def _build_payload(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+    ) -> dict[str, Any]:
+        messages: list[dict[str, Any]] = []
+        sys_txt = self.system_prompt
+        if system_hint:
+            sys_txt = f"{sys_txt}\n\n{system_hint}"
+        messages.append({"role": "system", "content": sys_txt})
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                messages.append({"role": role, "content": content})
+        if snapshot_b64:
+            messages.append(
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": user_text},
+                        {"type": "image_url", "image_url": {"url": _as_data_url(snapshot_b64)}},
+                    ],
+                }
+            )
+        else:
+            messages.append({"role": "user", "content": user_text})
+
+        payload: dict[str, Any] = {
+            "model": self.model,
+            "messages": messages,
+            "stream": True,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        if self.extra_body:
+            payload.update(self.extra_body)
+        return payload
 
     async def stream_turn(
         self,
@@ -94,70 +297,75 @@ class _StdlibOpenAISSEAdapter(BotAdapter):
         snapshot_b64: str | None = None,
         cancel_event: asyncio.Event | None = None,
     ) -> AsyncIterator[BotEvent]:
-        messages: list[dict[str, Any]] = []
-        sys_txt = self.system_prompt
-        if system_hint:
-            sys_txt = f"{sys_txt}\n\n{system_hint}"
-        messages.append({"role": "system", "content": sys_txt})
-        for turn in (history or [])[-12:]:
-            messages.append({"role": turn["role"], "content": turn["content"]})
-        if snapshot_b64:
-            messages.append(
-                {
-                    "role": "user",
-                    "content": [
-                        {"type": "text", "text": user_text},
-                        {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{snapshot_b64}"}},
-                    ],
-                }
-            )
-        else:
-            messages.append({"role": "user", "content": user_text})
-
-        payload = {
-            "model": self.model,
-            "messages": messages,
-            "stream": True,
-            "temperature": self.temperature,
-            "max_tokens": self.max_tokens,
-        }
-        headers = {"Content-Type": "application/json", "Accept": "text/event-stream"}
+        payload = self._build_payload(
+            user_text,
+            system_hint=system_hint,
+            history=history,
+            snapshot_b64=snapshot_b64,
+        )
+        headers = {"Content-Type": "application/json", "Accept": "text/event-stream", **self.extra_headers}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
+        endpoint = self._endpoint()
+        ssl_ctx = ssl._create_unverified_context() if (self.insecure and endpoint.startswith("https://")) else None
         loop = asyncio.get_running_loop()
         q: asyncio.Queue[BotEvent | None] = asyncio.Queue()
         stop_flag = threading.Event()
+        think_filter = _ThinkBlockFilter()
 
         def _worker() -> None:
             try:
                 req = urllib.request.Request(
-                    self._endpoint(),
+                    endpoint,
                     data=json.dumps(payload).encode("utf-8"),
                     headers=headers,
                     method="POST",
                 )
-                with urllib.request.urlopen(req, timeout=90.0) as resp:
-                    for raw_line in resp:
-                        if stop_flag.is_set():
-                            break
-                        line = raw_line.decode("utf-8", errors="replace").strip()
-                        if not line or not line.startswith("data:"):
-                            continue
-                        data_str = line[5:].strip()
-                        if data_str == "[DONE]":
-                            break
-                        try:
-                            obj = json.loads(data_str)
-                        except json.JSONDecodeError:
-                            continue
-                        choices = obj.get("choices") or []
-                        if not choices:
-                            continue
-                        delta = (choices[0].get("delta") or {}).get("content")
-                        if delta:
-                            loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=str(delta)))
+                open_kwargs: dict[str, Any] = {"timeout": 90.0}
+                if ssl_ctx is not None:
+                    open_kwargs["context"] = ssl_ctx
+                with urllib.request.urlopen(req, **open_kwargs) as resp:
+                    resp_headers = getattr(resp, "headers", None)
+                    ctype = str(resp_headers.get("Content-Type") or "").lower() if resp_headers else ""
+                    if ctype and "json" in ctype and "event-stream" not in ctype:
+                        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        msg_content = (((body.get("choices") or [{}])[0].get("message") or {}).get("content")) or ""
+                        cleaned = think_filter.push(str(msg_content)) + think_filter.flush()
+                        if cleaned:
+                            loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=cleaned))
+                    else:
+                        for raw_line in resp:
+                            if stop_flag.is_set():
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if data_str == "[DONE]":
+                                break
+                            try:
+                                obj = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            choices = obj.get("choices") or []
+                            if not choices:
+                                continue
+                            delta = (choices[0].get("delta") or {}).get("content")
+                            if delta:
+                                cleaned = think_filter.push(str(delta))
+                                if cleaned:
+                                    loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=cleaned))
+                        tail = think_filter.flush()
+                        if tail:
+                            loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=tail))
                 loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="turn_end"))
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    detail = str(exc)
+                loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="error", error=f"HTTP {exc.code}: {detail}"))
             except Exception as exc:
                 loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="error", error=str(exc)))
             finally:
@@ -180,6 +388,340 @@ class _StdlibOpenAISSEAdapter(BotAdapter):
                     return
         finally:
             stop_flag.set()
+
+
+class _StdlibGeminiNativeSSEAdapter(BotAdapter):
+    """Zero-dependency Gemini native `streamGenerateContent` SSE adapter with Google Search grounding + vision."""
+
+    name = "antigravity"
+
+    def __init__(
+        self,
+        *,
+        api_key: str,
+        model: str = "gemini-2.5-flash",
+        base_url: str = "https://generativelanguage.googleapis.com/v1beta",
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+        temperature: float = 0.7,
+        max_tokens: int = 320,
+        enable_search: bool = True,
+        adapter_name: str = "antigravity",
+        insecure: bool = False,
+    ) -> None:
+        self.api_key = api_key
+        self.model = model
+        self.base_url = base_url.rstrip("/")
+        self.system_prompt = system_prompt
+        self.temperature = temperature
+        self.max_tokens = max_tokens
+        self.enable_search = enable_search
+        self.name = adapter_name
+        self.insecure = insecure
+
+    def _endpoint(self) -> str:
+        if ":streamGenerateContent" in self.base_url:
+            return self.base_url
+        model_path = self.model if self.model.startswith("models/") else f"models/{self.model}"
+        return f"{self.base_url}/{model_path}:streamGenerateContent?alt=sse"
+
+    def _build_payload(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+    ) -> dict[str, Any]:
+        sys_txt = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
+        contents: list[dict[str, Any]] = []
+        for turn in (history or [])[-12:]:
+            role = turn.get("role")
+            content = turn.get("content")
+            if role in ("user", "assistant") and content:
+                gem_role = "model" if role == "assistant" else "user"
+                contents.append({"role": gem_role, "parts": [{"text": content}]})
+
+        user_parts: list[dict[str, Any]] = []
+        if snapshot_b64:
+            mime, raw_b64 = _extract_image_data(snapshot_b64)
+            user_parts.append({"inlineData": {"mimeType": mime, "data": raw_b64}})
+        user_parts.append({"text": user_text})
+        contents.append({"role": "user", "parts": user_parts})
+
+        payload: dict[str, Any] = {
+            "systemInstruction": {"parts": [{"text": sys_txt}]},
+            "contents": contents,
+            "generationConfig": {
+                "temperature": self.temperature,
+                "maxOutputTokens": self.max_tokens,
+            },
+        }
+        if self.enable_search:
+            payload["tools"] = [{"google_search": {}}]
+        return payload
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        payload = self._build_payload(
+            user_text,
+            system_hint=system_hint,
+            history=history,
+            snapshot_b64=snapshot_b64,
+        )
+        headers = {
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+            "x-goog-api-key": self.api_key,
+        }
+        endpoint = self._endpoint()
+        ssl_ctx = ssl._create_unverified_context() if (self.insecure and endpoint.startswith("https://")) else None
+        loop = asyncio.get_running_loop()
+        q: asyncio.Queue[BotEvent | None] = asyncio.Queue()
+        stop_flag = threading.Event()
+        think_filter = _ThinkBlockFilter()
+
+        def _emit_chunk_obj(obj: Any) -> None:
+            if not isinstance(obj, dict):
+                return
+            candidates = obj.get("candidates") or []
+            if not candidates:
+                return
+            parts = ((candidates[0].get("content") or {}).get("parts")) or []
+            for part in parts:
+                if not isinstance(part, dict) or part.get("thought"):
+                    continue
+                txt = part.get("text")
+                if txt:
+                    cleaned = think_filter.push(str(txt))
+                    if cleaned:
+                        loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=cleaned))
+
+        def _worker() -> None:
+            try:
+                req = urllib.request.Request(
+                    endpoint,
+                    data=json.dumps(payload).encode("utf-8"),
+                    headers=headers,
+                    method="POST",
+                )
+                open_kwargs: dict[str, Any] = {"timeout": 90.0}
+                if ssl_ctx is not None:
+                    open_kwargs["context"] = ssl_ctx
+                with urllib.request.urlopen(req, **open_kwargs) as resp:
+                    resp_headers = getattr(resp, "headers", None)
+                    ctype = str(resp_headers.get("Content-Type") or "").lower() if resp_headers else ""
+                    if ctype and "json" in ctype and "event-stream" not in ctype:
+                        body = json.loads(resp.read().decode("utf-8", errors="replace"))
+                        for item in body if isinstance(body, list) else [body]:
+                            _emit_chunk_obj(item)
+                    else:
+                        for raw_line in resp:
+                            if stop_flag.is_set():
+                                break
+                            line = raw_line.decode("utf-8", errors="replace").strip()
+                            if not line or not line.startswith("data:"):
+                                continue
+                            data_str = line[5:].strip()
+                            if not data_str or data_str == "[DONE]":
+                                continue
+                            try:
+                                obj = json.loads(data_str)
+                            except json.JSONDecodeError:
+                                continue
+                            _emit_chunk_obj(obj)
+                    tail = think_filter.flush()
+                    if tail:
+                        loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="text_delta", text=tail))
+                loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="turn_end"))
+            except urllib.error.HTTPError as exc:
+                try:
+                    detail = exc.read().decode("utf-8", errors="replace")[:300]
+                except Exception:
+                    detail = str(exc)
+                loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="error", error=f"Gemini HTTP {exc.code}: {detail}"))
+            except Exception as exc:
+                loop.call_soon_threadsafe(q.put_nowait, BotEvent(kind="error", error=str(exc)))
+            finally:
+                loop.call_soon_threadsafe(q.put_nowait, None)
+
+        threading.Thread(target=_worker, daemon=True).start()
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    stop_flag.set()
+                    return
+                try:
+                    ev = await asyncio.wait_for(q.get(), timeout=0.15)
+                except asyncio.TimeoutError:
+                    continue
+                if ev is None:
+                    return
+                yield ev
+                if ev.kind in ("turn_end", "error"):
+                    return
+        finally:
+            stop_flag.set()
+
+
+class _StdlibAgyCLIAdapter(BotAdapter):
+    """Google Antigravity `agy` CLI subprocess adapter with `<think>` stripping and barge-in termination."""
+
+    name = "antigravity"
+
+    def __init__(
+        self,
+        *,
+        binary: str = "agy",
+        cwd: str | None = None,
+        extra_args: list[str] | None = None,
+        system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT,
+    ) -> None:
+        self.binary = binary
+        self.cwd = cwd
+        self.extra_args = list(extra_args or [])
+        self.system_prompt = system_prompt
+        self._active_proc: asyncio.subprocess.Process | None = None
+
+    async def notify_barge_in(self) -> None:
+        proc = self._active_proc
+        if proc is not None and proc.returncode is None:
+            proc.terminate()
+
+    async def close(self) -> None:
+        await self.notify_barge_in()
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        ctx_lines = [self.system_prompt]
+        if system_hint:
+            ctx_lines.append(system_hint)
+        for turn in (history or [])[-6:]:
+            role = "User" if turn.get("role") == "user" else "Assistant"
+            ctx_lines.append(f"{role}: {turn.get('content', '')}")
+        ctx_lines.append(f"User: {user_text}")
+        prompt = "\n".join(ctx_lines)
+
+        cmd = [self.binary, *self.extra_args, prompt] if self.extra_args else [self.binary, "-p", prompt]
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.PIPE,
+            cwd=self.cwd,
+            limit=4 * 1024 * 1024,
+        )
+        self._active_proc = proc
+        assert proc.stdout is not None
+        think_filter = _ThinkBlockFilter()
+        emitted = False
+        try:
+            while True:
+                if cancel_event and cancel_event.is_set():
+                    proc.terminate()
+                    return
+                try:
+                    raw = await asyncio.wait_for(proc.stdout.readline(), timeout=0.2)
+                except asyncio.TimeoutError:
+                    if proc.returncode is not None:
+                        break
+                    continue
+                if not raw:
+                    break
+                text_line = raw.decode("utf-8", errors="replace")
+                stripped = text_line.strip()
+                piece = text_line
+                if stripped.startswith("{") and stripped.endswith("}"):
+                    try:
+                        evt = json.loads(stripped)
+                        if isinstance(evt, dict):
+                            if evt.get("type") in ("error", "turn.failed"):
+                                yield BotEvent(kind="error", error=str(evt.get("error") or "agy_cli_error"))
+                                return
+                            piece = str(evt.get("delta") or evt.get("text") or evt.get("result") or "")
+                    except json.JSONDecodeError:
+                        piece = text_line
+                cleaned = think_filter.push(piece)
+                if cleaned:
+                    emitted = True
+                    yield BotEvent(kind="text_delta", text=cleaned)
+            tail = think_filter.flush()
+            if tail:
+                emitted = True
+                yield BotEvent(kind="text_delta", text=tail)
+            rc = await proc.wait()
+            if rc and not emitted:
+                err_txt = ""
+                if proc.stderr is not None:
+                    err_txt = (await proc.stderr.read()).decode("utf-8", errors="replace").strip()[:300]
+                yield BotEvent(kind="error", error=err_txt or f"agy exited with status {rc}")
+                return
+            yield BotEvent(kind="turn_end")
+        finally:
+            if self._active_proc is proc:
+                self._active_proc = None
+            if proc.returncode is None:
+                proc.terminate()
+
+
+class _AntigravitySDKAdapter(BotAdapter):
+    """Streaming adapter backed by the `google-antigravity` Python SDK (`google.antigravity.Agent`)."""
+
+    name = "antigravity"
+
+    def __init__(self, *, system_prompt: str = DEFAULT_VOICE_SYSTEM_PROMPT, cwd: str | None = None) -> None:
+        self.system_prompt = system_prompt
+        self.cwd = cwd
+
+    async def stream_turn(
+        self,
+        user_text: str,
+        *,
+        system_hint: str = "",
+        history: list[dict[str, str]] | None = None,
+        snapshot_b64: str | None = None,
+        cancel_event: asyncio.Event | None = None,
+    ) -> AsyncIterator[BotEvent]:
+        from google.antigravity import Agent, CapabilitiesConfig, LocalAgentConfig  # type: ignore[import-not-found]
+
+        sys_txt = f"{self.system_prompt}\n\n{system_hint}" if system_hint else self.system_prompt
+        config = LocalAgentConfig(system_instructions=sys_txt, capabilities=CapabilitiesConfig())
+        ctx_lines: list[str] = []
+        for turn in (history or [])[-6:]:
+            role = "User" if turn.get("role") == "user" else "Assistant"
+            ctx_lines.append(f"{role}: {turn.get('content', '')}")
+        ctx_lines.append(user_text if not ctx_lines else f"User: {user_text}")
+        prompt = "\n".join(ctx_lines)
+        think_filter = _ThinkBlockFilter()
+        try:
+            async with Agent(config) as agent:
+                response = await agent.chat(prompt)
+                async for token in response:
+                    if cancel_event and cancel_event.is_set():
+                        return
+                    cleaned = think_filter.push(str(token))
+                    if cleaned:
+                        yield BotEvent(kind="text_delta", text=cleaned)
+                tail = think_filter.flush()
+                if tail:
+                    yield BotEvent(kind="text_delta", text=tail)
+            yield BotEvent(kind="turn_end")
+        except asyncio.CancelledError:
+            raise
+        except Exception as exc:
+            yield BotEvent(kind="error", error=str(exc))
 
 
 class _StdlibWebSocket:
@@ -314,6 +856,69 @@ class _StdlibWebSocket:
             pass
 
 
+_NON_CHAT_MODEL_RE = re.compile(r"image|embed|rerank|moderation|whisper|tts|audio", re.I)
+
+
+def _resolve_grok_model(base_url: str, api_key: str, requested_model: str, *, insecure: bool = False) -> str:
+    default_model = os.environ.get("SPARKLIVE_GROK_MODEL", "grok-3-fast").strip() or "grok-3-fast"
+    clean = requested_model.strip()
+    if not clean:
+        return default_model
+    if clean.lower() != "auto":
+        return clean
+
+    root = base_url.rstrip("/")
+    if root.endswith("/chat/completions"):
+        root = root[: -len("/chat/completions")]
+    models_url = f"{root}/models" if root.endswith("/v1") else f"{root}/v1/models"
+    req = urllib.request.Request(
+        models_url,
+        headers={"Accept": "application/json", "Authorization": f"Bearer {api_key}"},
+        method="GET",
+    )
+    ssl_ctx = ssl._create_unverified_context() if (insecure and models_url.startswith("https://")) else None
+    try:
+        open_kwargs: dict[str, Any] = {"timeout": 6.0}
+        if ssl_ctx is not None:
+            open_kwargs["context"] = ssl_ctx
+        with urllib.request.urlopen(req, **open_kwargs) as resp:
+            data = json.loads(resp.read().decode("utf-8", errors="replace"))
+        rows = data.get("data") if isinstance(data, dict) else data
+        ids = [
+            str(item.get("id") or "")
+            for item in (rows or [])
+            if isinstance(item, dict) and item.get("id") and not _NON_CHAT_MODEL_RE.search(str(item.get("id")))
+        ]
+        if ids:
+            fast = [m for m in ids if any(tok in m.lower() for tok in ("fast", "mini", "lite"))]
+            return fast[0] if fast else ids[0]
+    except Exception:
+        pass
+    return default_model
+
+
+def _has_antigravity_sdk() -> bool:
+    if "google.antigravity" in sys.modules:
+        return sys.modules["google.antigravity"] is not None
+    try:
+        return importlib.util.find_spec("google.antigravity") is not None
+    except (ImportError, ValueError, AttributeError):
+        return False
+
+
+def _default_agent_name(bot_kind: str) -> str:
+    kind = bot_kind.strip().lower()
+    if kind in ("antigravity", "agy"):
+        return "Google Antigravity"
+    if kind in ("grok", "xai"):
+        return "xAI Grok"
+    if kind == "hermes":
+        return "Hermes Agent"
+    if kind == "gemini":
+        return "Google Gemini"
+    return f"laptop-{bot_kind}"
+
+
 def _build_local_adapter(
     bot_kind: str,
     *,
@@ -324,35 +929,185 @@ def _build_local_adapter(
     cwd: str = "",
     extra_args: str = "",
     system_prompt: str = "",
+    live_search: bool = False,
+    insecure: bool = False,
 ) -> BotAdapter:
     kind = bot_kind.strip().lower()
     sys_prompt = system_prompt.strip() or DEFAULT_VOICE_SYSTEM_PROMPT
     extra = shlex.split(extra_args) if extra_args.strip() else []
+
     if kind in ("claude", "claude-code", "claude_code"):
+        if ClaudeCodeAdapter is None:  # pragma: no cover
+            raise RuntimeError("ClaudeCodeAdapter requires bridge.adapters")
         return ClaudeCodeAdapter(
             binary=binary or "claude",
             cwd=cwd or os.getcwd(),
             extra_args=extra,
             system_prompt=sys_prompt,
         )
+
     if kind == "codex":
+        if CodexAdapter is None:  # pragma: no cover
+            raise RuntimeError("CodexAdapter requires bridge.adapters")
         return CodexAdapter(
             binary=binary or "codex",
             cwd=cwd or os.getcwd(),
             extra_args=extra,
             system_prompt=sys_prompt,
         )
-    if kind in ("openai", "openai-sse", "hermes", "openclaw", "ollama", "vllm", "neon"):
+
+    if kind in ("grok", "xai"):
+        key = (api_key or os.environ.get("XAI_API_KEY") or os.environ.get("GROK_API_KEY") or "").strip()
+        if not key:
+            raise ValueError(
+                "Missing xAI Grok API key. Set `export XAI_API_KEY=...` (or `GROK_API_KEY`, or pass `--api-key`), "
+                "or paste your key once under 'xAI (Grok)' in the SparkLive Studio Mind panel."
+            )
+        url = (bot_url or os.environ.get("XAI_API_URL") or "https://api.x.ai/v1").strip()
+        mdl = _resolve_grok_model(url, key, model, insecure=insecure)
+        use_search = bool(live_search) or _env_truthy("SPARKLIVE_GROK_LIVE_SEARCH")
+        extra_body = {"search_parameters": {"mode": "auto"}} if use_search else None
+        return _StdlibOpenAISSEAdapter(
+            base_url=url,
+            model=mdl,
+            api_key=key,
+            system_prompt=sys_prompt,
+            extra_body=extra_body,
+            adapter_name="grok",
+            insecure=insecure,
+        )
+
+    if kind in ("antigravity", "agy"):
+        # Priority 1: OpenAI-compatible local/LiteRT/proxy endpoint (--bot-url or ANTIGRAVITY_OPENAI_URL)
+        openai_url = (bot_url or os.environ.get("ANTIGRAVITY_OPENAI_URL") or "").strip()
+        if openai_url:
+            key = (
+                api_key
+                or os.environ.get("ANTIGRAVITY_API_KEY")
+                or os.environ.get("GEMINI_API_KEY")
+                or os.environ.get("GOOGLE_API_KEY")
+                or os.environ.get("OPENAI_API_KEY")
+                or ""
+            ).strip()
+            mdl = (
+                model
+                or os.environ.get("ANTIGRAVITY_MODEL")
+                or os.environ.get("SPARKLIVE_ANTIGRAVITY_MODEL")
+                or "gemini-2.5-flash"
+            ).strip()
+            return _StdlibOpenAISSEAdapter(
+                base_url=openai_url,
+                model=mdl,
+                api_key=key,
+                system_prompt=sys_prompt,
+                adapter_name="antigravity",
+                insecure=insecure,
+            )
+
+        # Priority 2: `agy` CLI (--binary or `agy` on PATH) when --bot-url is not set
+        agy_bin = binary.strip() or (shutil.which("agy") or "")
+        if agy_bin:
+            return _StdlibAgyCLIAdapter(
+                binary=agy_bin,
+                cwd=cwd or os.getcwd(),
+                extra_args=extra,
+                system_prompt=sys_prompt,
+            )
+
+        # Priority 3: Gemini native streamGenerateContent (with Google Search grounding + vision) or google-antigravity SDK
+        gemini_key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        if gemini_key:
+            enable_grounding = bool(live_search) or _env_truthy("SPARKLIVE_GEMINI_GROUNDING", default=True)
+            gem_url = (
+                os.environ.get("SPARKLIVE_GEMINI_API_URL") or "https://generativelanguage.googleapis.com/v1beta"
+            ).strip()
+            mdl = (model or os.environ.get("SPARKLIVE_GEMINI_MODEL") or "gemini-2.5-flash").strip()
+            return _StdlibGeminiNativeSSEAdapter(
+                api_key=gemini_key,
+                model=mdl,
+                base_url=gem_url,
+                system_prompt=sys_prompt,
+                enable_search=enable_grounding,
+                adapter_name="antigravity",
+                insecure=insecure,
+            )
+
+        if _has_antigravity_sdk():
+            return _AntigravitySDKAdapter(system_prompt=sys_prompt, cwd=cwd or os.getcwd())
+
+        raise ValueError(
+            "Google Antigravity attach needs one of the following configured:\n"
+            "  1. Live Gemini + Google Search grounding:  export GEMINI_API_KEY=<your-key>\n"
+            "  2. Local/proxy Antigravity OpenAI URL:     export ANTIGRAVITY_OPENAI_URL=http://127.0.0.1:8080/v1\n"
+            "  3. Antigravity CLI (`agy`) or SDK:         install `agy` on PATH or `pip install google-antigravity`\n"
+            "  4. Or register SparkLive's MCP tools inside Antigravity:\n"
+            "       ./bin/sparklive mcp --install antigravity"
+        )
+
+    if kind == "gemini":
+        key = (api_key or os.environ.get("GEMINI_API_KEY") or os.environ.get("GOOGLE_API_KEY") or "").strip()
+        mdl = (model or os.environ.get("SPARKLIVE_GEMINI_MODEL") or "gemini-2.5-flash").strip()
+        if not key and not bot_url:
+            raise ValueError(
+                "Missing Gemini API key. Set `export GEMINI_API_KEY=...` (or pass `--api-key`), "
+                "or add your key under 'Google Gemini' in the SparkLive Studio Mind panel."
+            )
+        if live_search and not bot_url:
+            gem_url = (
+                os.environ.get("SPARKLIVE_GEMINI_API_URL") or "https://generativelanguage.googleapis.com/v1beta"
+            ).strip()
+            return _StdlibGeminiNativeSSEAdapter(
+                api_key=key,
+                model=mdl,
+                base_url=gem_url,
+                system_prompt=sys_prompt,
+                enable_search=True,
+                adapter_name="gemini",
+                insecure=insecure,
+            )
+        url = (bot_url or "https://generativelanguage.googleapis.com/v1beta/openai").strip()
+        return _StdlibOpenAISSEAdapter(
+            base_url=url,
+            model=mdl,
+            api_key=key,
+            system_prompt=sys_prompt,
+            adapter_name="gemini",
+            insecure=insecure,
+        )
+
+    if kind == "hermes":
+        key = (api_key or os.environ.get("HERMES_API_KEY") or os.environ.get("OPENAI_API_KEY") or "").strip()
+        url = (
+            bot_url
+            or os.environ.get("HERMES_API_URL")
+            or os.environ.get("SPARKLIVE_BOT_URL")
+            or "http://127.0.0.1:11434/v1"
+        ).strip()
+        mdl = (model or os.environ.get("HERMES_MODEL") or os.environ.get("SPARKLIVE_BOT_MODEL") or "gpt-4o-mini").strip()
+        return _StdlibOpenAISSEAdapter(
+            base_url=url,
+            model=mdl,
+            api_key=key,
+            system_prompt=sys_prompt,
+            adapter_name="hermes",
+            insecure=insecure,
+        )
+
+    if kind in ("openai", "openai-sse", "openclaw", "ollama", "vllm", "neon"):
         key = api_key or os.environ.get("OPENAI_API_KEY", "")
         url = bot_url or os.environ.get("SPARKLIVE_BOT_URL", "http://127.0.0.1:11434/v1")
         mdl = model or os.environ.get("SPARKLIVE_BOT_MODEL", "gpt-4o-mini")
-        try:
-            import aiohttp  # noqa: F401
+        return _StdlibOpenAISSEAdapter(
+            base_url=url,
+            model=mdl,
+            api_key=key,
+            system_prompt=sys_prompt,
+            insecure=insecure,
+        )
 
-            return OpenAISSEAdapter(base_url=url, model=mdl, api_key=key, system_prompt=sys_prompt)
-        except ImportError:
-            return _StdlibOpenAISSEAdapter(base_url=url, model=mdl, api_key=key, system_prompt=sys_prompt)
     if kind in ("anthropic", "claude-api"):
+        if AnthropicSSEAdapter is None:  # pragma: no cover
+            raise RuntimeError("AnthropicSSEAdapter requires bridge.adapters")
         key = api_key or os.environ.get("ANTHROPIC_API_KEY", "")
         return AnthropicSSEAdapter(
             api_key=key,
@@ -360,8 +1115,10 @@ def _build_local_adapter(
             base_url=bot_url or "https://api.anthropic.com",
             system_prompt=sys_prompt,
         )
+
     if kind == "echo":
         return EchoAdapter()
+
     raise ValueError(f"Unsupported attach bot kind: {bot_kind}")
 
 
@@ -381,7 +1138,10 @@ def _configure_remote_bridge(
         method="POST",
     )
     ctx = ssl._create_unverified_context() if (insecure and http_url.startswith("https://")) else None
-    with urllib.request.urlopen(req, timeout=15.0, context=ctx) as resp:
+    open_kwargs: dict[str, Any] = {"timeout": 15.0}
+    if ctx is not None:
+        open_kwargs["context"] = ctx
+    with urllib.request.urlopen(req, **open_kwargs) as resp:
         data = json.loads(resp.read().decode("utf-8"))
         if not data.get("ok"):
             raise RuntimeError(f"Remote bridge config rejected: {data}")
@@ -415,8 +1175,9 @@ async def run_attach_loop(
     system_prompt: str = "",
     auto_config: bool = True,
     insecure: bool = False,
+    live_search: bool = False,
 ) -> None:
-    agent_name = name or f"laptop-{bot_kind}"
+    agent_name = name or _default_agent_name(bot_kind)
     adapter = _build_local_adapter(
         bot_kind,
         bot_url=bot_url,
@@ -426,6 +1187,8 @@ async def run_attach_loop(
         cwd=cwd,
         extra_args=extra_args,
         system_prompt=system_prompt,
+        live_search=live_search,
+        insecure=insecure,
     )
     ws_url = _http_to_ws_agent_url(sparklive_url, agent_name)
     headers = {"Authorization": f"Bearer {token}"} if token else {}
@@ -458,9 +1221,17 @@ async def run_attach_loop(
         active_task = None
         active_cancel = None
 
-    async def _handle_turn(ws: _StdlibWebSocket, turn_id: str, text: str, social_hint: str, snap_b64: str, cancel_ev: asyncio.Event) -> None:
+    async def _handle_turn(
+        ws: _StdlibWebSocket,
+        turn_id: str,
+        text: str,
+        social_hint: str,
+        snap_b64: str,
+        cancel_ev: asyncio.Event,
+    ) -> None:
         print(f"\n[You] {text}", flush=True)
         parts: list[str] = []
+        think_filter = _ThinkBlockFilter()
         try:
             async for ev in adapter.stream_turn(
                 text,
@@ -472,11 +1243,14 @@ async def run_attach_loop(
                 if cancel_ev.is_set():
                     return
                 if ev.kind == "text_delta" and ev.text:
-                    parts.append(ev.text)
-                    sys.stdout.write(ev.text)
+                    spoken = think_filter.push(ev.text)
+                    if not spoken:
+                        continue
+                    parts.append(spoken)
+                    sys.stdout.write(spoken)
                     sys.stdout.flush()
                     await ws.send_json(
-                        {"type": "assistant.text_delta", "turn_id": turn_id, "text": ev.text, "tone": ev.tone}
+                        {"type": "assistant.text_delta", "turn_id": turn_id, "text": spoken, "tone": ev.tone}
                     )
                 elif ev.kind == "direct":
                     await ws.send_json(
@@ -489,6 +1263,14 @@ async def run_attach_loop(
                 elif ev.kind == "turn_end":
                     break
             if not cancel_ev.is_set():
+                tail = think_filter.flush()
+                if tail:
+                    parts.append(tail)
+                    sys.stdout.write(tail)
+                    sys.stdout.flush()
+                    await ws.send_json(
+                        {"type": "assistant.text_delta", "turn_id": turn_id, "text": tail, "tone": ""}
+                    )
                 reply = "".join(parts).strip()
                 if reply:
                     print("", flush=True)
@@ -512,7 +1294,7 @@ async def run_attach_loop(
             try:
                 ws = await _StdlibWebSocket.connect(ws_url, headers=headers, insecure=insecure)
                 await ws.send_json({"type": "agent.hello", "name": agent_name, "adapter": adapter.name})
-                print(f"[sparklive-attach] connected! Talk to your avatar in the browser or SparkLiveMac.", flush=True)
+                print("[sparklive-attach] connected! Talk to your avatar in the browser or SparkLiveMac.", flush=True)
                 while True:
                     raw = await ws.recv_text()
                     if raw is None:

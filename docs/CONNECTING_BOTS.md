@@ -17,19 +17,125 @@ A reply is spoken in one voice from its first sentence to its last. The bridge p
 
 The quickest route needs no command line. Open the studio, and in the **Mind** panel pick a brain for the avatar:
 
-- **Direct model**: This Spark, Anthropic, OpenAI, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls.
-- **A model that listens**: Fish Audio Realtime1-Mini Thinker. See section 9.
-- **Enntity Runtime**: see section 8.
+- **Direct model**: This Spark, Anthropic, OpenAI, **xAI (Grok)**, Google Gemini, Groq, OpenRouter, DeepSeek, Ollama, or any OpenAI-compatible endpoint. Paste a key once (it stays on the box) and press **Hear the first word** to see the model's time to first word; for a live call pick a small, fast model. The model is told the avatar's name and the manner you wrote, and nothing else: it does not remember earlier calls.
+- **An agent of your own**: **Claude Code**, **Codex**, **Google Antigravity**, **Hermes Agent**, or **Claude Desktop / MCP Live**. Pick one in the Mind panel to see the exact `sparklive attach` (or `sparklive mcp --install`) command for your box; the status dot turns green as soon as your agent connects.
+- **A model that listens**: Fish Audio Realtime1-Mini Thinker. See section 12.
+- **Enntity Runtime**: see section 11.
 
 Each avatar keeps its own mind, and the bridge switches minds when you call a different avatar. Avatars with no saved mind use the bridge configuration described in the sections below. The same settings are available over HTTP at `/v1/mind/*` (see `docs/API.md`).
 
 ---
 
-## 1. Hermes, OpenClaw, Ollama, vLLM, LiteLLM, or OpenAI API (SSE)
+## 1. Claude Desktop (Live Two-Way Voice, Webcam Vision & Ambient Presence via MCP)
 
-Any bot exposing an OpenAI-compatible `/v1/chat/completions` streaming endpoint works out of the box:
+Register SparkLive's zero-dependency stdio MCP server into **Claude Desktop** with one command (safely preserving all existing MCP servers and writing a `.sparklive.bak` backup):
 
 ```bash
+# Register in Claude Desktop (macOS & Linux):
+./bin/sparklive mcp --install claude-desktop
+
+# Optional: point at a remote Spark box or pin a default avatar slug:
+./bin/sparklive mcp --install claude-desktop --url http://127.0.0.1:8790 --entity mira
+
+# Inspect the JSON entry without modifying files, or remove it later:
+./bin/sparklive mcp --print-config
+./bin/sparklive mcp --uninstall --install claude-desktop
+```
+
+Restart Claude Desktop after installing. Claude Desktop then gains both **live two-way voice conversation + webcam vision** and **ambient stage presence**:
+
+- **Live two-way voice conversation & webcam vision**:
+  - `avatar_converse` — speaks `text` aloud through the 25 fps avatar and waits (`wait_for_reply=True`) for the human caller's spoken response over `/ws/agent`, returning their transcript (plus an MCP `image/jpeg` content block when `include_camera=True` so Claude Desktop can see the caller through their webcam) while using all of Claude Desktop's other outside-world MCP connectors!
+  - `avatar_listen` — connects to `/ws/agent` as `adapter="mcp-agent"` (turning **Claude Desktop / MCP Live** green in the Studio Mind panel) and waits for the next spoken utterance + optional webcam snapshot from the stage.
+- **Ambient embodiment & stage direction**:
+  - `avatar_speak` — speaks text aloud with automatic sentence chunking, Drama 3 expressive voice registers (`warm`, `curious`, `playful`, `excited`, `soft`, `thoughtful`, `whisper`), inline `[laughs]` / `[whispering]` cues, and optional `interrupt=True`.
+  - `avatar_direct` — sets facial `mood` or triggers a subtle physical `gesture`.
+  - `avatar_perform` — plays (or lists with `list_only=True`) filmed 25 fps motion/gesture clips on stage.
+  - `avatar_overlay` / `avatar_clear_overlay` — fades a local screenshot, chart, or diagram onto the live avatar video stream and fades back cleanly.
+  - `avatar_list`, `avatar_switch`, `avatar_status` — inspects loaded avatars, hot-switches the active avatar on stage, and checks engine health.
+
+---
+
+## 2. Google Antigravity (MCP Embodiment + Live Search Voice Agent)
+
+SparkLive integrates with **Google Antigravity** in **both directions**:
+
+### A. Give Every Antigravity Agent & Swarm a Face, Voice, and Ears (`sparklive mcp`)
+
+Install SparkLive into Google Antigravity (`~/.gemini/config/mcp_config.json`, preserving all existing MCP entries):
+
+```bash
+./bin/sparklive mcp --install antigravity
+# Or install into Claude Desktop, Google Antigravity, and Claude Code at once:
+./bin/sparklive mcp --install all
+```
+
+Every Antigravity IDE agent, `agy` CLI session, subagent, or multi-agent swarm can immediately call `avatar_speak`, `avatar_perform`, `avatar_direct`, `avatar_overlay` (to show live charts, UI screenshots, or diffs on the avatar video stream), and `avatar_converse` / `avatar_listen` (to hold live two-way voice calls with webcam vision).
+
+### B. Talk to a Google Antigravity Voice Agent (`sparklive attach antigravity`)
+
+In the Studio **Mind** panel, pick **Google Antigravity** under *An agent of your own* (or attach directly for the whole bridge). When attached, it reports `adapter="antigravity"` (`name="Google Antigravity"`), turning the Studio Mind panel indicator green, suppressing `<think>…</think>` reasoning blocks before TTS, and streaming with `<30 ms` barge-in:
+
+```bash
+# Mode 1 (Live Gemini + Google Search grounding + webcam vision — zero pip deps):
+export GEMINI_API_KEY="<your-gemini-api-key>"
+./bin/sparklive attach --url http://127.0.0.1:8790 antigravity --live-search
+
+# Mode 2 (Local Antigravity CLI `agy` on PATH, or explicit --binary):
+./bin/sparklive attach --url http://127.0.0.1:8790 agy
+
+# Mode 3 (Local/proxy Antigravity or LiteRT OpenAI-compatible SSE endpoint):
+ANTIGRAVITY_OPENAI_URL="http://127.0.0.1:8080/v1" \
+  ./bin/sparklive attach --url http://127.0.0.1:8790 antigravity
+```
+
+Execution priority when running `sparklive attach antigravity` (or alias `agy`):
+1. `--bot-url` or `ANTIGRAVITY_OPENAI_URL` — streams over OpenAI-compatible SSE.
+2. `agy` CLI (`--binary` or `agy` on `PATH`) — runs per turn with instant subprocess termination on barge-in.
+3. `GEMINI_API_KEY` / `GOOGLE_API_KEY` (or the `google-antigravity` Python SDK) — streams via Gemini's `streamGenerateContent` SSE endpoint with **Google Search grounding** (`tools=[{"google_search": {}}]` enabled by default or via `--live-search` / `SPARKLIVE_GEMINI_GROUNDING=1`) and live webcam vision (`snapshot_b64`).
+
+---
+
+## 3. xAI Grok Bot (Live Web + X Search Grounding & Webcam Vision)
+
+Connect **xAI Grok** either directly from the Studio Mind panel or via `sparklive attach` with real-time Web + X (Twitter) outside-world search grounding:
+
+### A. From the Studio Mind Panel
+Open the avatar's **Mind** panel, select **xAI (Grok)** under *Direct model*, paste your `XAI_API_KEY` (or export `XAI_API_KEY` / `GROK_API_KEY` in the gateway environment), and pick a fast Grok model (such as `grok-3-fast` or Grok 4).
+
+### B. From Any Laptop (`sparklive attach grok --live-search`, zero `pip install`)
+
+```bash
+export XAI_API_KEY="<your-xai-api-key>"
+
+# Attach xAI Grok with live Web + X (Twitter) search grounding and webcam vision:
+./bin/sparklive attach --url http://127.0.0.1:8790 grok --live-search
+
+# Auto-discover the fastest chat model from xAI's /v1/models endpoint (alias `xai`):
+./bin/sparklive attach --url http://127.0.0.1:8790 xai --model auto --live-search
+```
+
+- Resolves your key from `--api-key`, `XAI_API_KEY`, or `GROK_API_KEY` and defaults to `SPARKLIVE_GROK_MODEL` (`grok-3-fast`).
+- When `--live-search` (or `SPARKLIVE_GROK_LIVE_SEARCH=1`) is enabled, attaches `"search_parameters": {"mode": "auto"}` so Grok answers spoken questions with live Web and X posts.
+- Automatically forwards live caller webcam snapshots (`snapshot_b64`) when camera sharing is enabled and strips `<think>…</think>` reasoning tags before speaking.
+
+---
+
+## 4. Hermes, OpenClaw, Gemini, Ollama, vLLM, or OpenAI API (SSE)
+
+Any bot exposing an OpenAI-compatible `/v1/chat/completions` streaming endpoint works either directly on the gateway (`sparklive bridge`) or from a laptop (`sparklive attach`):
+
+```bash
+# Attach a local Hermes Agent (defaults to $HERMES_API_URL or http://127.0.0.1:11434/v1,
+# and reports adapter="hermes" so "Hermes Agent" turns green in the Studio Mind panel):
+HERMES_API_URL="http://127.0.0.1:8642/v1" \
+  ./bin/sparklive attach --url http://127.0.0.1:8790 hermes --model hermes-3
+
+# Attach Google Gemini directly (with optional --live-search Google Search grounding):
+GEMINI_API_KEY="<your-gemini-api-key>" \
+  ./bin/sparklive attach --url http://127.0.0.1:8790 gemini --live-search
+
+# Or point the gateway directly at Ollama, OpenClaw, vLLM, or LiteLLM:
 ./bin/sparklive bridge \
   --kind openai \
   --base-url http://127.0.0.1:11434/v1 \
@@ -40,10 +146,10 @@ For authenticated cloud/proxy endpoints, set `OPENAI_API_KEY` in the gateway env
 
 ---
 
-## 2. Anthropic Messages API (Direct Claude SSE)
+## 5. Anthropic Messages API (Direct Claude SSE)
 
 ```bash
-export ANTHROPIC_API_KEY="sk-ant-..."
+export ANTHROPIC_API_KEY="<your-anthropic-api-key>"
 ./bin/sparklive bridge \
   --kind anthropic \
   --model claude-haiku-5-5
@@ -51,28 +157,31 @@ export ANTHROPIC_API_KEY="sk-ant-..."
 
 ---
 
-## 3. Claude Code or Codex Running on Your Laptop (`sparklive attach`, zero `pip install`)
+## 6. Claude Code or Codex Running on Your Laptop (`sparklive attach`, zero `pip install`)
 
-Most people keep `claude` or `codex` authenticated on their Mac/Linux laptop while SparkLive runs on a headless DGX Spark over LAN or Tailscale. Use `sparklive attach` right from your laptop (pure Python stdlib — zero `pip install` needed!) to bridge your laptop's CLI or local HTTP bot into the remote SparkLive server over `/ws/agent` with live token streaming and `<30 ms` barge-in:
+Most people keep `claude` or `codex` authenticated on their Mac/Linux laptop while SparkLive runs on a local Mac or a headless DGX Spark over LAN or Tailscale. Use `sparklive attach` right from your laptop (pure Python stdlib — zero `pip install` needed!) to bridge your laptop's CLI or local HTTP bot into the SparkLive server over `/ws/agent` with live token streaming and `<30 ms` barge-in:
 
 ```bash
 # On your Mac / laptop — bridge your laptop's Claude Code or Codex to your Spark:
-./bin/sparklive attach --url https://<your-spark>.ts.net:8790 claude
-./bin/sparklive attach --url https://<your-spark>.ts.net:8790 codex
+./bin/sparklive attach --url https://<your-spark-host>:8790 claude
+./bin/sparklive attach --url https://<your-spark-host>:8790 codex
 
-# Or bridge a laptop-local OpenAI-compatible server (Ollama, Hermes, vLLM, etc.):
-./bin/sparklive attach --url https://<your-spark>.ts.net:8790 openai \
+# Also register SparkLive's MCP tools in Claude Code if you want ambient tools inside coding sessions:
+./bin/sparklive mcp --install claude-code
+
+# Or bridge a laptop-local OpenAI-compatible server (Ollama, Hermes, OpenClaw, vLLM, etc.):
+./bin/sparklive attach --url https://<your-spark-host>:8790 openai \
   --bot-url http://127.0.0.1:11434/v1 --model qwen3
 ```
 
-The studio gives you the command. In an avatar's Mind editor, choose **Claude Code** or **Codex** under Provider: it shows the command for your box, waits while you run it, and turns green once the session has attached and answered one line as the avatar. Chosen that way, the session is told the avatar's name and manner on every turn. The studio's command adds `--no-auto-config`, so the session answers only for avatars whose mind is that agent.
+The studio gives you the command. In an avatar's Mind editor, choose **Claude Code**, **Codex**, **Google Antigravity**, or **Hermes Agent** under Provider: it shows the command for your box, waits while you run it, and turns green once the session has attached and answered one line as the avatar. Chosen that way, the session is told the avatar's name and manner on every turn. The studio's command adds `--no-auto-config`, so the session answers only for avatars whose mind is that agent.
 
 Run as above, without that flag, the attached session also speaks through any avatar that has no mind of its own saved in the studio. An avatar whose saved mind is a model keeps using that model.
 
 The session stays open for the whole call, so it remembers the conversation; interrupting it stops the reply, not the session. As started above, Claude Code brings everything it has on your laptop: tools, connectors and your personal instructions. That is the point if you want your own agent on the call, and it costs time: the first reply waits for all of it to load. For a plain conversation, leave them out:
 
 ```bash
-./bin/sparklive attach --url https://<your-spark>.ts.net:8790 claude --extra-args \
+./bin/sparklive attach --url https://<your-spark-host>:8790 claude --extra-args \
   "--model claude-sonnet-5-5 --tools '' --strict-mcp-config --disable-slash-commands --setting-sources project"
 ```
 
@@ -80,7 +189,7 @@ Measured from a Mac to a Spark on the same network, from sending a typed line to
 
 ---
 
-## 4. Same-Host Claude Code or Codex CLI
+## 7. Same-Host Claude Code or Codex CLI
 
 If `claude` or `codex` is installed directly on the SparkLive host, the gateway can also spawn it directly:
 
@@ -91,9 +200,9 @@ If `claude` or `codex` is installed directly on the SparkLive host, the gateway 
 
 ---
 
-## 5. Custom Personal Bot Daemon (Bidirectional `/ws/agent`)
+## 8. Custom Outside-World Personal Bot Daemon (Bidirectional `/ws/agent`)
 
-For agents that maintain their own memory, tools, and multi-step orchestration (e.g. a custom Hermes daemon, LangGraph, or PydanticAI bot), connect outbound to `ws://<host>:8790/ws/agent` using the Python SDK:
+For outside-world agents that maintain their own memory, web/search/browser tools, and multi-step orchestration (e.g. a custom Hermes daemon, OpenClaw agent, LangGraph, or PydanticAI bot), connect outbound to `ws://<host>:8790/ws/agent` using the Python SDK (or any WebSocket client speaking the 5-event JSON protocol below):
 
 ```bash
 pip install -e "./sdk/python[agent]"
@@ -104,11 +213,11 @@ pip install -e "./sdk/python[agent]"
 import asyncio
 from sparklive import SparkLiveAgent, TurnContext
 
-agent = SparkLiveAgent("ws://127.0.0.1:8790/ws/agent", name="my-bot")
+agent = SparkLiveAgent("ws://127.0.0.1:8790/ws/agent", name="my-outside-world-bot")
 
 @agent.on_turn
 async def handle(ctx: TurnContext):
-    # Optional facial reaction while thinking
+    # Optional facial reaction while thinking or calling external tools
     await ctx.direct(mood="curious")
 
     # ctx.text is the user's transcript
@@ -127,6 +236,7 @@ asyncio.run(agent.run_forever())
   - `{"type": "user.speech_start"}` — user started talking; cancel current generation immediately.
   - `{"type": "user.turn", "turn_id": "...", "text": "...", "social_hint": "...", "snapshot_b64": "..."}`
 - **Bot → Bridge:**
+  - `{"type": "agent.hello", "name": "My Agent", "adapter": "antigravity"}` — optional handshake identifying the attached agent to the Studio Mind panel.
   - `{"type": "assistant.text_delta", "turn_id": "...", "text": "...", "tone": ""}`
   - `{"type": "assistant.direct", "mood": "smile", "gesture": "nod"}`
   - `{"type": "assistant.overlay", "image_b64": "...", "caption": "..."}`
@@ -135,9 +245,9 @@ asyncio.run(agent.run_forever())
 
 ---
 
-## 6. Optional Ambient Desk-Presence MCP Server
+## 9. Manual Stdio MCP Server Configuration
 
-For terminal coding agents that only want to speak notifications, react visually, or show overlays on demand (not for sub-second voice calls), register `bin/sparklive mcp`:
+If you prefer editing an MCP client configuration manually (or connecting Cursor, Windsurf, Zed, or another MCP host) rather than running `./bin/sparklive mcp --install ...`, run `./bin/sparklive mcp --print-config` or add:
 
 ```json
 {
@@ -153,17 +263,17 @@ For terminal coding agents that only want to speak notifications, react visually
 }
 ```
 
-Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_status`.
+Tools exposed: `avatar_speak`, `avatar_direct`, `avatar_perform`, `avatar_overlay`, `avatar_clear_overlay`, `avatar_list`, `avatar_switch`, `avatar_status`, `avatar_listen`, `avatar_converse`.
 
 ---
 
-## 7. Direct Engine Compatibility (No Bridge)
+## 10. Direct Engine Compatibility (No Bridge)
 
 If you already run an external runtime (such as a custom ACP/presence runtime), leave the Voice-Call Bridge idle and continue driving `:8790` / `:8791` directly via `/v1/live/speak`, `/v1/live/direct`, `/v1/live/barge_in`, `/v1/audio/transcriptions`, `/v1/systemone`, and `/ws/stream?paired=1`.
 
 ---
 
-## 8. Enntity Runtime (a Real Entity Behind the Avatar)
+## 11. Enntity Runtime (a Real Entity Behind the Avatar)
 
 With a direct model the avatar is a convincing voice and face with a name. With an [Enntity Runtime](https://github.com/Enntity) it is an entity: identity, memory and character come from the runtime, and SparkLive performs the speech and body language the runtime sends.
 
@@ -173,13 +283,13 @@ Set the avatar's brain to **Enntity Runtime** in the Mind panel, then connect on
 
 1. **Dial a runtime gateway**: enter its `ws://` or `wss://` address and an access token in the panel.
 2. **Run the runtime on this box**: start the gateway with `SPARKLIVE_ENNTITY_RUNTIME_CMD="enn acp"` (and `ENNTITY_RUNTIME_TOKEN` if it needs one). The command is read from the environment only; it cannot be set from the browser or the API.
-3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 5).
+3. **Let it call in**: leave the address empty and the avatar waits for a runtime, or any agent, on `/ws/agent` (section 8).
 
 When SparkLive reaches out to the runtime (a `runtime_url`, or the local command) it tells it on connect which moods and ready gestures this avatar has. A runtime that calls in on `/ws/agent` is not told.
 
 ---
 
-## 9. Fish Audio Realtime1-Mini Thinker (a Mind That Listens)
+## 12. Fish Audio Realtime1-Mini Thinker (a Mind That Listens)
 
 [`fishaudio/realtime1-mini-thinker`](https://huggingface.co/fishaudio/realtime1-mini-thinker) is a speech-in, text-out model: it takes the caller's audio and answers in text. Every other mind here reads a transcript. This one is sent the utterance itself, so it hears tone, hesitation and emphasis, and the avatar says its words in its own Drama 3 voice.
 

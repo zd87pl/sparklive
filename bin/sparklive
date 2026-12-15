@@ -471,7 +471,83 @@ def cmd_local(args: argparse.Namespace) -> int:
                 proc.kill()
 
 
-def cmd_mcp(_args: argparse.Namespace) -> int:
+def _format_mcp_summary(res: dict, *, print_only: bool, uninstall: bool) -> str:
+    lines: list[str] = []
+    if print_only:
+        if isinstance(res.get("mcpServers"), dict):
+            snippet = {"mcpServers": res["mcpServers"]}
+        elif isinstance(res.get("config"), dict):
+            snippet = res["config"]
+        elif isinstance(res.get("entry"), dict):
+            snippet = {"mcpServers": {"sparklive": res["entry"]}}
+        else:
+            snippet = res
+        lines.append(json.dumps(snippet, indent=2, default=str))
+
+    raw_targets = (
+        res.get("targets")
+        or res.get("results")
+        or res.get("installed")
+        or res.get("removed")
+        or res.get("paths")
+    )
+    path_lines: list[str] = []
+    if isinstance(raw_targets, dict):
+        for target_name, info in raw_targets.items():
+            if isinstance(info, dict):
+                p = info.get("path") or info.get("config_path") or info
+                status = info.get("status") or info.get("action") or ""
+                suffix = f" ({status})" if status else ""
+                path_lines.append(f"  - {target_name}: {p}{suffix}")
+            else:
+                path_lines.append(f"  - {target_name}: {info}")
+    elif isinstance(raw_targets, list):
+        for item in raw_targets:
+            if isinstance(item, dict):
+                tname = item.get("target") or item.get("name") or "target"
+                p = item.get("path") or item.get("config_path") or item
+                status = item.get("status") or item.get("action") or ""
+                suffix = f" ({status})" if status else ""
+                path_lines.append(f"  - {tname}: {p}{suffix}")
+            else:
+                path_lines.append(f"  - {item}")
+
+    if print_only:
+        if path_lines:
+            lines.append("Target configuration paths:")
+            lines.extend(path_lines)
+        return "\n".join(lines)
+
+    header = "Removed SparkLive MCP server entry:" if uninstall else "Registered SparkLive MCP server:"
+    if path_lines:
+        lines.append(header)
+        lines.extend(path_lines)
+        if not uninstall:
+            lines.append("Restart Claude Desktop or reload MCP servers in Google Antigravity / Claude Code to use SparkLive.")
+    else:
+        lines.append(json.dumps(res, indent=2, default=str))
+    return "\n".join(lines)
+
+
+def cmd_mcp(args: argparse.Namespace) -> int:
+    if args.install or args.print_config or args.uninstall:
+        from bridge.mcp_installer import configure_mcp
+
+        targets = list(args.install) if args.install else ["all"]
+        res = configure_mcp(
+            targets=targets,
+            repo_root=REPO_ROOT,
+            sparklive_url=args.url,
+            entity=args.entity,
+            print_only=args.print_config,
+            uninstall=args.uninstall,
+        )
+        if isinstance(res, dict):
+            print(_format_mcp_summary(res, print_only=args.print_config, uninstall=args.uninstall), flush=True)
+            return 0 if res.get("ok", True) else 1
+        print(str(res), flush=True)
+        return 0
+
     from bridge.mcp_server import main as mcp_main
 
     mcp_main()
@@ -499,14 +575,18 @@ def cmd_attach(args: argparse.Namespace) -> int:
                 system_prompt=args.system_prompt,
                 auto_config=not args.no_auto_config,
                 insecure=args.insecure,
+                live_search=bool(getattr(args, "live_search", False)),
             )
         )
+    except ValueError as exc:
+        print(f"[sparklive-attach] {exc}", file=sys.stderr, flush=True)
+        return 1
     except KeyboardInterrupt:
         print("\n[sparklive-attach] stopped.", flush=True)
     return 0
 
 
-def main() -> int:
+def build_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(prog="sparklive", description="SparkLive CLI — Avatar Studio, Bot Bridge & Engine")
     sub = ap.add_subparsers(dest="cmd", required=True)
 
@@ -595,15 +675,50 @@ def main() -> int:
     p_loc.add_argument("--dry-run", action="store_true")
     p_loc.set_defaults(func=cmd_local)
 
-    sub.add_parser("mcp", help="Run optional ambient desk-presence stdio MCP server").set_defaults(func=cmd_mcp)
+    p_mcp = sub.add_parser("mcp", help="Run SparkLive stdio MCP server or register it in Claude Desktop / Antigravity / Claude Code")
+    p_mcp.add_argument(
+        "--install",
+        action="append",
+        choices=["claude-desktop", "antigravity", "claude-code", "all"],
+        help="Register SparkLive MCP server in Claude Desktop, Google Antigravity, and/or Claude Code",
+    )
+    p_mcp.add_argument(
+        "--print-config",
+        action="store_true",
+        help="Print the MCP JSON configuration without modifying files",
+    )
+    p_mcp.add_argument(
+        "--uninstall",
+        action="store_true",
+        help="Remove SparkLive MCP server entry from selected targets",
+    )
+    p_mcp.add_argument("--url", default=os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790"))
+    p_mcp.add_argument("--entity", default="")
+    p_mcp.set_defaults(func=cmd_mcp)
 
     p_at = sub.add_parser(
         "attach",
-        help="Bridge a local laptop bot (claude, codex, openai/hermes/ollama/neon) into a remote SparkLive server (zero pip deps)",
+        help="Bridge a local or cloud bot (claude, codex, grok, antigravity, gemini, openai/hermes/ollama/neon) into a SparkLive server (zero pip deps)",
     )
     p_at.add_argument(
         "bot",
-        choices=["claude", "codex", "openai", "hermes", "openclaw", "ollama", "vllm", "neon", "anthropic", "echo"],
+        choices=[
+            "claude",
+            "codex",
+            "grok",
+            "xai",
+            "antigravity",
+            "agy",
+            "gemini",
+            "openai",
+            "hermes",
+            "openclaw",
+            "ollama",
+            "vllm",
+            "neon",
+            "anthropic",
+            "echo",
+        ],
         help="Local or HTTP bot backend to attach",
     )
     p_at.add_argument("--url", default=os.environ.get("SPARKLIVE_URL", "http://127.0.0.1:8790"), help="Remote SparkLive gateway URL (http/https/ws/wss)")
@@ -613,15 +728,24 @@ def main() -> int:
     p_at.add_argument("--bot-url", default="", help="Base URL for OpenAI/Anthropic-compatible HTTP bots (e.g. http://127.0.0.1:11434/v1)")
     p_at.add_argument("--model", default="", help="Model name for OpenAI/Anthropic-compatible HTTP bots")
     p_at.add_argument("--api-key", default="", help="Optional API key override")
-    p_at.add_argument("--binary", default="", help="Optional path override for claude or codex binary")
-    p_at.add_argument("--cwd", default="", help="Working directory for claude or codex")
-    p_at.add_argument("--extra-args", default="", help="Extra CLI arguments passed to claude or codex")
+    p_at.add_argument("--binary", default="", help="Optional path override for claude, codex, or agy binary")
+    p_at.add_argument("--cwd", default="", help="Working directory for claude, codex, or agy")
+    p_at.add_argument("--extra-args", default="", help="Extra CLI arguments passed to claude, codex, or agy")
     p_at.add_argument("--system-prompt", default="", help="Optional voice system prompt override")
+    p_at.add_argument(
+        "--live-search",
+        action="store_true",
+        help="Enable live web/X/Google search grounding for supported bots (grok, antigravity, gemini)",
+    )
     p_at.add_argument("--no-auto-config", action="store_true", help="Do not POST /v1/bridge/config {kind: agent-ws}")
     p_at.add_argument("--insecure", action="store_true", help="Skip TLS certificate verification for self-signed LAN certs")
     p_at.set_defaults(func=cmd_attach)
+    return ap
 
-    args = ap.parse_args()
+
+def main(argv: list[str] | None = None) -> int:
+    ap = build_parser()
+    args = ap.parse_args(argv)
     return int(args.func(args))
 
 
