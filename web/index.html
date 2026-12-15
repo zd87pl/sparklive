@@ -954,7 +954,9 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
       ${direct ? `
         <label class="field">Provider<select class="f-provider">${[["A model", false], ["An agent of your own", true]].map(([group, own]) => `<optgroup label="${group}">${
           S.providers.filter((x) => Boolean(x.attach) === own).map((x) => `<option value="${esc(x.id)}" ${x.id === b.provider ? "selected" : ""}>${esc(x.label)}</option>`).join("")}</optgroup>`).join("")}</select></label>
-        ${p.attach ? `<p class="note" style="margin-bottom:9px">Run this where ${esc(p.label)} is signed in, in a SparkLive folder. With none there, <code>git clone https://github.com/Enntity/sparklive</code> first: it needs only Python.</p>
+        ${p.attach ? `<p class="note" style="margin-bottom:9px">${p.attach === "mcp"
+          ? "Run this once in your SparkLive folder to register the MCP server in Claude Desktop and Google Antigravity, then restart your MCP client."
+          : `Run this where ${esc(p.label)} is signed in, in a SparkLive folder. With none there, <code>git clone https://github.com/Enntity/sparklive</code> first: it needs only Python.`}</p>
           <div class="keyrow"><code class="f-cmd">${esc(attachCommand(p))}</code><button class="link f-copy">Copy</button></div>` : ""}
         ${p.id === "custom" || p.id === "ollama" || p.endpoint ? `<label class="field">Endpoint<input class="f-base" placeholder="${esc(p.base_url || "https://host/v1")}" value="${esc(b.base_url)}" /></label>` : ""}
         ${!p.key_env ? "" : p.has_key && !replacing
@@ -974,7 +976,9 @@ function mindForm(root, mind, { action, onSubmit, title = true, why = "" }) {
     if (direct) { loadModels(); check(); watchAgent(); }
   }
   // The command that attaches an agent of your own to this box, from wherever it is signed in.
-  const attachCommand = (p) => `./bin/sparklive attach --url ${ORIGIN}${ORIGIN.startsWith("https:") ? " --insecure" : ""}${S.agent.needs_token ? " --token YOUR_AGENT_TOKEN" : ""} --no-auto-config ${p.attach}`;
+  const attachCommand = (p) => p.attach === "mcp"
+    ? "./bin/sparklive mcp --install all"
+    : `./bin/sparklive attach --url ${ORIGIN}${ORIGIN.startsWith("https:") ? " --insecure" : ""}${S.agent.needs_token ? " --token YOUR_AGENT_TOKEN" : ""} --no-auto-config ${p.attach}`;
   const attached = (p) => Boolean(S.agent.connected && (!S.agent.adapter || S.agent.adapter === p.id));
   // An agent attaches from outside this page: look for it while its command is on screen, and check it when it arrives.
   let watching = 0;

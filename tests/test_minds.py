@@ -158,7 +158,7 @@ class MindStoreUnitTests(unittest.TestCase):
             self.assertIn(p["kind"], ("openai", "anthropic", "local-glitter", "agent-ws", "fish-thinker"))
             self.assertTrue(p["label"])
             if p["kind"] == "agent-ws":  # an agent of your own is attached, not called: no address, key or model
-                self.assertIn(p["attach"], ("claude", "codex"))
+                self.assertIn(p["attach"], ("claude", "codex", "antigravity", "hermes", "mcp"))
                 self.assertFalse(p["base_url"] or p["key_env"] or p["needs_key"] or p["default_model"], p["id"])
             elif p["id"] not in ("local", "custom"):
                 self.assertTrue(p["base_url"].startswith("http"), p["id"])
@@ -490,7 +490,16 @@ class MindHttpTests(AioHTTPTestCase):
             return (await (await self.client.get("/v1/mind/providers")).json())["agent"]
 
         listing = (await (await self.client.get("/v1/mind/providers")).json())["providers"]
-        self.assertEqual({p["id"]: p.get("attach") for p in listing if p.get("attach")}, {"claude-code": "claude", "codex": "codex"})
+        self.assertEqual(
+            {p["id"]: p.get("attach") for p in listing if p.get("attach")},
+            {
+                "claude-code": "claude",
+                "codex": "codex",
+                "antigravity": "antigravity",
+                "hermes": "hermes",
+                "mcp-agent": "mcp",
+            },
+        )
         await self.client.put("/v1/mind/nova", json={"name": "Nova", "persona": "Dry wit.", "brain": {"provider": "claude-code"}})
         self.assertEqual(await agent(), {"connected": False, "name": "", "adapter": "", "since": 0, "needs_token": False})  # no light yet
         tried = await (await self.client.post("/v1/mind/test", json={"name": "Nova", "brain": {"provider": "claude-code"}})).json()
