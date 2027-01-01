@@ -1,16 +1,22 @@
 // SPDX-License-Identifier: Apache-2.0
 // Cloudflare Worker proxy + static asset host for SparkLive Cloud & Browser Avatar (Juicer).
 
+import { verifyCloudflareAccessJwt } from "./access";
+
 export interface Env {
   ASSETS: Fetcher;
   AVATAR_BUCKET?: R2Bucket;
   XAI_API_KEY?: string;
+  CF_ACCESS_TEAM_DOMAIN?: string;
+  CF_ACCESS_AUD?: string;
+  CF_ACCESS_ALLOWED_EMAIL?: string;
 }
 
 const DEFAULT_MODEL = "grok-4.7";
 const FALLBACK_MODELS = ["gemini-helium-xhigh"] as const;
 const XAI_CLIENT_SECRETS_URL = "https://api.x.ai/v1/realtime/client_secrets";
 const XAI_REALTIME_UPSTREAM_URL = "https://api.x.ai/v1/realtime";
+const ASSET_CACHE_CONTROL = "private, max-age=86400";
 
 const ASSET_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Origin": "*",
@@ -18,7 +24,7 @@ const ASSET_CORS_HEADERS: Record<string, string> = {
   "Access-Control-Allow-Headers": "Range, Content-Type, Authorization",
   "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, ETag",
   "Cross-Origin-Resource-Policy": "cross-origin",
-  "Cache-Control": "public, max-age=86400",
+  "Cache-Control": ASSET_CACHE_CONTROL,
 };
 
 const COOP_COEP_HEADERS: Record<string, string> = {
@@ -31,8 +37,8 @@ function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, 
     status,
     headers: {
       "Content-Type": "application/json; charset=utf-8",
-      "Cache-Control": "no-store",
       ...extraHeaders,
+      "Cache-Control": "no-store",
     },
   });
 }
@@ -161,6 +167,7 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
 
     const headers = new Headers(ASSET_CORS_HEADERS);
     rangedObject.writeHttpMetadata(headers);
+    headers.set("Cache-Control", ASSET_CACHE_CONTROL);
     if (!headers.has("Content-Type")) {
       headers.set("Content-Type", guessContentType(key));
     }
@@ -179,6 +186,7 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
 
   const headers = new Headers(ASSET_CORS_HEADERS);
   object.writeHttpMetadata(headers);
+  headers.set("Cache-Control", ASSET_CACHE_CONTROL);
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", guessContentType(key));
   }
@@ -324,6 +332,13 @@ export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const url = new URL(request.url);
     const { pathname } = url;
+
+    if (pathname === "/api" || pathname.startsWith("/api/")) {
+      const access = await verifyCloudflareAccessJwt(request, env);
+      if (!access.ok) {
+        return jsonResponse({ error: "Forbidden" }, 403);
+      }
+    }
 
     if (pathname === "/api/health") {
       return handleHealth(env);
