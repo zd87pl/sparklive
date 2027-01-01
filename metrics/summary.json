@@ -1,0 +1,164 @@
+{
+  "generatedAt": "2027-01-01T20:37:36.303Z",
+  "url": "https://sparklive-juicer-avatar.zd-66b.workers.dev",
+  "config": {
+    "provider": "auto",
+    "turns": 5,
+    "bargeIns": 3,
+    "settleMs": 1800,
+    "turnTimeoutMs": 15000,
+    "bargeInAfterFirstAudioMs": 400,
+    "headless": true
+  },
+  "profiles": {
+    "desktop": {
+      "profile": "desktop",
+      "viewport": {
+        "width": 1280,
+        "height": 800
+      },
+      "isMobile": false,
+      "hasTouch": false,
+      "frameCount": 105,
+      "turnCount": 11,
+      "interruptedTurnCount": 3,
+      "fps": {
+        "p50": 44.67,
+        "p95": 4338.118,
+        "min": 2.51,
+        "max": 10000
+      },
+      "frameMs": {
+        "p50": 349.99,
+        "p95": 433.32
+      },
+      "responseLatencyMs": {
+        "median": 859.69,
+        "p95": 3095.821
+      },
+      "lipsyncOffsetMs": {
+        "medianFrameAbs": 0,
+        "p95FrameAbs": 13.12,
+        "medianTurnAbs": 3.25
+      },
+      "bargeInMs": {
+        "median": 0.1,
+        "p95": 0.217
+      },
+      "enginesUsed": [
+        "dsp-fallback"
+      ],
+      "providersUsed": [
+        "xai"
+      ],
+      "avatarLoadedAny": true,
+      "statusSnapshot": {
+        "provider": "xai",
+        "chatState": "Idle",
+        "lipsyncEngine": "dsp-fallback",
+        "avatarLoaded": true,
+        "webgl2Supported": true,
+        "assetUrl": "/api/assets/juicer-avatar.zip",
+        "metricsCount": {
+          "total": 117,
+          "frames": 106,
+          "turns": 11
+        },
+        "lastTurn": {
+          "provider": "xai",
+          "responseLatencyMs": null,
+          "bargeInMs": null,
+          "lipsyncOffsetMs": -15,
+          "interrupted": false
+        }
+      },
+      "consoleErrors": [],
+      "pageErrors": []
+    },
+    "mobile": {
+      "profile": "mobile",
+      "viewport": {
+        "width": 390,
+        "height": 844
+      },
+      "isMobile": true,
+      "hasTouch": true,
+      "frameCount": 117,
+      "turnCount": 11,
+      "interruptedTurnCount": 3,
+      "fps": {
+        "p50": 10.76,
+        "p95": 3941.182,
+        "min": 2.69,
+        "max": 10000
+      },
+      "frameMs": {
+        "p50": 333.33,
+        "p95": 436.652
+      },
+      "responseLatencyMs": {
+        "median": 1056.06,
+        "p95": 2707.406
+      },
+      "lipsyncOffsetMs": {
+        "medianFrameAbs": 0,
+        "p95FrameAbs": 15,
+        "medianTurnAbs": 0
+      },
+      "bargeInMs": {
+        "median": 0.11,
+        "p95": 0.263
+      },
+      "enginesUsed": [
+        "dsp-fallback"
+      ],
+      "providersUsed": [
+        "xai"
+      ],
+      "avatarLoadedAny": true,
+      "statusSnapshot": {
+        "provider": "xai",
+        "chatState": "Idle",
+        "lipsyncEngine": "dsp-fallback",
+        "avatarLoaded": true,
+        "webgl2Supported": true,
+        "assetUrl": "/api/assets/juicer-avatar.zip",
+        "metricsCount": {
+          "total": 129,
+          "frames": 118,
+          "turns": 11
+        },
+        "lastTurn": {
+          "provider": "xai",
+          "responseLatencyMs": null,
+          "bargeInMs": null,
+          "lipsyncOffsetMs": -15,
+          "interrupted": false
+        }
+      },
+      "consoleErrors": [],
+      "pageErrors": []
+    }
+  },
+  "gates": {
+    "measured": {
+      "medianResponseLatencyMs": true,
+      "responseLatencySource": "xai-realtime",
+      "realXaiMedianResponseLatencyMs": true,
+      "bargeInLatencyMs": true,
+      "bargeInSource": "xai-realtime",
+      "realXaiBargeInLatencyMs": true,
+      "lipsyncClockOffsetMs": true,
+      "headlessDesktopAndMobileFps": true,
+      "consoleAndPageErrors": true
+    },
+    "notMeasurableYet": {
+      "realXaiEndToEndLatency": false,
+      "realXaiBargeInLatency": false,
+      "physicalDeviceGpuFps": "NOT MEASURED — headless Chromium with software WebGL/viewport emulation cannot substitute for physical iPhone/iPad GPU FPS",
+      "realHumanPerceptualLipSync": "NOT MEASURED — automated audio-clock offset cannot substitute for real human perceptual lip-sync evaluation",
+      "onnxModelLipSyncAccuracy": "NOT MEASURED — ran on DSP fallback (wav2arkit_cpu.onnx weights not loaded)",
+      "productionAvatarAssetPerf": false
+    }
+  }
+}

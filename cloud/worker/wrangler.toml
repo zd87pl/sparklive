@@ -1,0 +1,19 @@
+name = "sparklive-juicer-avatar"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+workers_dev = true
+preview_urls = false
+
+[vars]
+CF_ACCESS_TEAM_DOMAIN = "https://0x7d0.cloudflareaccess.com"
+CF_ACCESS_AUD = "cb9bde3c1454822ca37d6ace6505c42edcf19ea147dd53254a9cb02d69b3cd4c"
+CF_ACCESS_ALLOWED_EMAIL = "zd@pm.me"
+
+[assets]
+directory = "../../web/juicer/dist"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "AVATAR_BUCKET"
+bucket_name = "juicer-avatar"
