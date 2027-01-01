@@ -13,17 +13,31 @@ export interface Env {
 }
 
 const DEFAULT_MODEL = "grok-4.7";
+const DEFAULT_VOICE_MODEL = "grok-voice-latest";
+const ALLOWED_MODELS = new Set<string>(["grok-4.7", "grok-voice-latest"]);
+const ALLOWED_ASSET_KEYS = new Set<string>(["juicer-avatar.zip", "wav2arkit_q4.onnx"]);
 const FALLBACK_MODELS = ["gemini-helium-xhigh"] as const;
 const XAI_CLIENT_SECRETS_URL = "https://api.x.ai/v1/realtime/client_secrets";
 const XAI_REALTIME_UPSTREAM_URL = "https://api.x.ai/v1/realtime";
 const ASSET_CACHE_CONTROL = "private, max-age=86400";
 
-const ASSET_CORS_HEADERS: Record<string, string> = {
-  "Access-Control-Allow-Origin": "*",
-  "Access-Control-Allow-Methods": "GET, HEAD, OPTIONS",
-  "Access-Control-Allow-Headers": "Range, Content-Type, Authorization",
-  "Access-Control-Expose-Headers": "Content-Length, Content-Range, Accept-Ranges, ETag",
-  "Cross-Origin-Resource-Policy": "cross-origin",
+const RATE_LIMIT_WINDOW_MS = 60_000;
+const TOKEN_RATE_LIMIT_PER_MIN = 15;
+const WS_RATE_LIMIT_PER_MIN = 10;
+
+interface RateBucket {
+  timestamps: number[];
+}
+
+// Per-isolate sliding-window rate limiter (pair with Cloudflare WAF/DO for global limits).
+const rateLimitBuckets = new Map<string, RateBucket>();
+
+export function resetRateLimits(): void {
+  rateLimitBuckets.clear();
+}
+
+const ASSET_HEADERS: Record<string, string> = {
+  "Cross-Origin-Resource-Policy": "same-origin",
   "Cache-Control": ASSET_CACHE_CONTROL,
 };
 
@@ -32,7 +46,11 @@ const COOP_COEP_HEADERS: Record<string, string> = {
   "Cross-Origin-Embedder-Policy": "credentialless",
 };
 
-function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, string> = {}): Response {
+function jsonResponse(
+  body: unknown,
+  status = 200,
+  extraHeaders: Record<string, string> = {}
+): Response {
   return new Response(JSON.stringify(body), {
     status,
     headers: {
@@ -41,6 +59,60 @@ function jsonResponse(body: unknown, status = 200, extraHeaders: Record<string, 
       "Cache-Control": "no-store",
     },
   });
+}
+
+function getIdentityKey(request: Request, verifiedEmail: string): string {
+  const email = verifiedEmail.trim();
+  if (email) return `email:${email}`;
+  const ip = request.headers.get("CF-Connecting-IP")?.trim();
+  if (ip) return `ip:${ip}`;
+  return "ip:unknown";
+}
+
+function checkRateLimit(
+  bucketName: string,
+  identity: string,
+  limit: number,
+  windowMs = RATE_LIMIT_WINDOW_MS
+): { allowed: true } | { allowed: false; retryAfterSec: number } {
+  const now = Date.now();
+  const cutoff = now - windowMs;
+  const key = `${bucketName}:${identity}`;
+
+  // Opportunistic cleanup to keep bucket map bounded.
+  if (rateLimitBuckets.size > 512) {
+    for (const [k, b] of rateLimitBuckets) {
+      b.timestamps = b.timestamps.filter((t) => t > cutoff);
+      if (b.timestamps.length === 0) rateLimitBuckets.delete(k);
+    }
+  }
+
+  let bucket = rateLimitBuckets.get(key);
+  if (!bucket) {
+    bucket = { timestamps: [] };
+    rateLimitBuckets.set(key, bucket);
+  }
+  bucket.timestamps = bucket.timestamps.filter((t) => t > cutoff);
+
+  if (bucket.timestamps.length >= limit) {
+    const oldest = bucket.timestamps[0];
+    const retryAfterSec = Math.max(1, Math.ceil((oldest + windowMs - now) / 1000));
+    return { allowed: false, retryAfterSec };
+  }
+
+  bucket.timestamps.push(now);
+  return { allowed: true };
+}
+
+function checkSameOrigin(request: Request): boolean {
+  const origin = request.headers.get("Origin");
+  if (!origin) return false;
+  try {
+    const expectedOrigin = new URL(request.url).origin;
+    return origin === expectedOrigin;
+  } catch {
+    return false;
+  }
 }
 
 function guessContentType(key: string): string {
@@ -57,7 +129,10 @@ function guessContentType(key: string): string {
   return "application/octet-stream";
 }
 
-function parseByteRange(rangeHeader: string, totalSize: number): { offset: number; length: number } | null {
+function parseByteRange(
+  rangeHeader: string,
+  totalSize: number
+): { offset: number; length: number } | null {
   const match = /^bytes=(\d*)-(\d*)$/.exec(rangeHeader.trim());
   if (!match || totalSize <= 0) return null;
 
@@ -113,31 +188,31 @@ async function handleHealth(env: Env): Promise<Response> {
 
 async function handleAssetRequest(request: Request, env: Env, rawKey: string): Promise<Response> {
   if (request.method === "OPTIONS") {
-    return new Response(null, { status: 204, headers: ASSET_CORS_HEADERS });
+    return new Response(null, { status: 204, headers: ASSET_HEADERS });
   }
   if (request.method !== "GET" && request.method !== "HEAD") {
-    return jsonResponse({ error: "Method not allowed" }, 405, ASSET_CORS_HEADERS);
+    return jsonResponse({ error: "Method not allowed" }, 405, ASSET_HEADERS);
+  }
+
+  const key = sanitizeAssetKey(rawKey);
+  if (!key || !ALLOWED_ASSET_KEYS.has(key)) {
+    return jsonResponse({ error: "Asset not found" }, 404, ASSET_HEADERS);
   }
 
   if (!env.AVATAR_BUCKET) {
     return jsonResponse(
       { error: "AVATAR_BUCKET R2 binding not configured" },
       503,
-      ASSET_CORS_HEADERS
+      ASSET_HEADERS
     );
-  }
-
-  const key = sanitizeAssetKey(rawKey);
-  if (!key) {
-    return jsonResponse({ error: "Invalid asset key" }, 400, ASSET_CORS_HEADERS);
   }
 
   if (request.method === "HEAD") {
     const head = await env.AVATAR_BUCKET.head(key);
     if (!head) {
-      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_CORS_HEADERS);
+      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_HEADERS);
     }
-    const headers = new Headers(ASSET_CORS_HEADERS);
+    const headers = new Headers(ASSET_HEADERS);
     headers.set("Content-Type", head.httpMetadata?.contentType ?? guessContentType(key));
     headers.set("Content-Length", String(head.size));
     headers.set("Accept-Ranges", "bytes");
@@ -149,11 +224,11 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
   if (rangeHeader) {
     const head = await env.AVATAR_BUCKET.head(key);
     if (!head) {
-      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_CORS_HEADERS);
+      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_HEADERS);
     }
     const parsedRange = parseByteRange(rangeHeader, head.size);
     if (!parsedRange) {
-      const headers = new Headers(ASSET_CORS_HEADERS);
+      const headers = new Headers(ASSET_HEADERS);
       headers.set("Content-Range", `bytes */${head.size}`);
       return new Response(null, { status: 416, headers });
     }
@@ -162,12 +237,13 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
       range: { offset: parsedRange.offset, length: parsedRange.length },
     });
     if (!rangedObject) {
-      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_CORS_HEADERS);
+      return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_HEADERS);
     }
 
-    const headers = new Headers(ASSET_CORS_HEADERS);
+    const headers = new Headers(ASSET_HEADERS);
     rangedObject.writeHttpMetadata(headers);
     headers.set("Cache-Control", ASSET_CACHE_CONTROL);
+    headers.set("Cross-Origin-Resource-Policy", "same-origin");
     if (!headers.has("Content-Type")) {
       headers.set("Content-Type", guessContentType(key));
     }
@@ -181,12 +257,13 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
 
   const object = await env.AVATAR_BUCKET.get(key);
   if (!object) {
-    return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_CORS_HEADERS);
+    return jsonResponse({ error: `Asset not found: ${key}` }, 404, ASSET_HEADERS);
   }
 
-  const headers = new Headers(ASSET_CORS_HEADERS);
+  const headers = new Headers(ASSET_HEADERS);
   object.writeHttpMetadata(headers);
   headers.set("Cache-Control", ASSET_CACHE_CONTROL);
+  headers.set("Cross-Origin-Resource-Policy", "same-origin");
   if (!headers.has("Content-Type")) {
     headers.set("Content-Type", guessContentType(key));
   }
@@ -196,16 +273,55 @@ async function handleAssetRequest(request: Request, env: Env, rawKey: string): P
   return new Response(object.body, { status: 200, headers });
 }
 
-async function handleRealtimeToken(request: Request, env: Env): Promise<Response> {
+async function handleRealtimeToken(
+  request: Request,
+  env: Env,
+  identity: string
+): Promise<Response> {
+  if (!checkSameOrigin(request)) {
+    return jsonResponse({ error: "Forbidden: invalid origin" }, 403);
+  }
   if (request.method !== "POST") {
     return jsonResponse({ error: "Method not allowed" }, 405);
   }
+
+  const rate = checkRateLimit("token", identity, TOKEN_RATE_LIMIT_PER_MIN);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: "Too many requests" },
+      429,
+      { "Retry-After": String(rate.retryAfterSec) }
+    );
+  }
+
+  const incomingUrl = new URL(request.url);
+  const queryModel = incomingUrl.searchParams.get("model");
+  if (queryModel !== null && !ALLOWED_MODELS.has(queryModel)) {
+    return jsonResponse({ error: "Disallowed model" }, 400);
+  }
+
+  const rawBody = await request.text();
+  if (rawBody.trim().length > 0) {
+    let parsed: unknown;
+    try {
+      parsed = JSON.parse(rawBody);
+    } catch {
+      return jsonResponse({ error: "Invalid JSON body" }, 400);
+    }
+    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
+      return jsonResponse({ error: "Invalid JSON body" }, 400);
+    }
+    const bodyModel = (parsed as Record<string, unknown>).model;
+    if (bodyModel !== undefined) {
+      if (typeof bodyModel !== "string" || !ALLOWED_MODELS.has(bodyModel)) {
+        return jsonResponse({ error: "Disallowed model" }, 400);
+      }
+    }
+  }
+
   const apiKey = env.XAI_API_KEY?.trim();
   if (!apiKey) {
-    return jsonResponse(
-      { error: "XAI_API_KEY not configured", fallback: "mock" },
-      501
-    );
+    return jsonResponse({ error: "XAI_API_KEY not configured", fallback: "mock" }, 501);
   }
 
   const upstream = await fetch(XAI_CLIENT_SECRETS_URL, {
@@ -227,13 +343,13 @@ async function handleRealtimeToken(request: Request, env: Env): Promise<Response
   });
 }
 
-async function handleRealtimeWebSocket(request: Request, env: Env): Promise<Response> {
-  const apiKey = env.XAI_API_KEY?.trim();
-  if (!apiKey) {
-    return jsonResponse(
-      { error: "XAI_API_KEY not configured", fallback: "mock" },
-      501
-    );
+async function handleRealtimeWebSocket(
+  request: Request,
+  env: Env,
+  identity: string
+): Promise<Response> {
+  if (!checkSameOrigin(request)) {
+    return jsonResponse({ error: "Forbidden: invalid origin" }, 403);
   }
 
   const upgradeHeader = request.headers.get("Upgrade");
@@ -241,14 +357,29 @@ async function handleRealtimeWebSocket(request: Request, env: Env): Promise<Resp
     return jsonResponse({ error: "Expected Upgrade: websocket" }, 426);
   }
 
-  const incomingUrl = new URL(request.url);
-  const upstreamUrl = new URL(XAI_REALTIME_UPSTREAM_URL);
-  const modelParam = incomingUrl.searchParams.get("model");
-  if (modelParam) {
-    upstreamUrl.searchParams.set("model", modelParam);
-  } else {
-    upstreamUrl.searchParams.set("model", "grok-voice-latest");
+  const rate = checkRateLimit("ws", identity, WS_RATE_LIMIT_PER_MIN);
+  if (!rate.allowed) {
+    return jsonResponse(
+      { error: "Too many requests" },
+      429,
+      { "Retry-After": String(rate.retryAfterSec) }
+    );
   }
+
+  const incomingUrl = new URL(request.url);
+  const modelParam = incomingUrl.searchParams.get("model");
+  const selectedModel = modelParam ?? DEFAULT_VOICE_MODEL;
+  if (!ALLOWED_MODELS.has(selectedModel)) {
+    return jsonResponse({ error: "Disallowed model" }, 400);
+  }
+
+  const apiKey = env.XAI_API_KEY?.trim();
+  if (!apiKey) {
+    return jsonResponse({ error: "XAI_API_KEY not configured", fallback: "mock" }, 501);
+  }
+
+  const upstreamUrl = new URL(XAI_REALTIME_UPSTREAM_URL);
+  upstreamUrl.searchParams.set("model", selectedModel);
 
   const upstreamResponse = await fetch(upstreamUrl.toString(), {
     headers: {
@@ -261,7 +392,11 @@ async function handleRealtimeWebSocket(request: Request, env: Env): Promise<Resp
   if (!upstreamWs) {
     const errText = await upstreamResponse.text().catch(() => "Upstream WebSocket upgrade failed");
     return jsonResponse(
-      { error: "Failed to upgrade upstream xAI Realtime socket", status: upstreamResponse.status, detail: errText.slice(0, 300) },
+      {
+        error: "Failed to upgrade upstream xAI Realtime socket",
+        status: upstreamResponse.status,
+        detail: errText.slice(0, 300),
+      },
       502
     );
   }
@@ -306,7 +441,7 @@ async function handleRealtimeWebSocket(request: Request, env: Env): Promise<Resp
     safeClose(upstreamWs, 1011, "client socket error");
   });
   upstreamWs.addEventListener("error", () => {
-    safeClose(serverWs, 1011, "upstream socket error");
+    safeClose(upstreamWs, 1011, "upstream socket error");
   });
 
   return new Response(null, {
@@ -333,11 +468,13 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    let identity = "ip:unknown";
     if (pathname === "/api" || pathname.startsWith("/api/")) {
       const access = await verifyCloudflareAccessJwt(request, env);
       if (!access.ok) {
         return jsonResponse({ error: "Forbidden" }, 403);
       }
+      identity = getIdentityKey(request, access.email);
     }
 
     if (pathname === "/api/health") {
@@ -348,10 +485,15 @@ export default {
       return handleAssetRequest(request, env, key);
     }
     if (pathname === "/api/realtime/token") {
-      return handleRealtimeToken(request, env);
+      return handleRealtimeToken(request, env, identity);
     }
     if (pathname === "/api/realtime/ws") {
-      return handleRealtimeWebSocket(request, env);
+      return handleRealtimeWebSocket(request, env, identity);
+    }
+    if (pathname === "/api" || pathname.startsWith("/api/")) {
+      return jsonResponse({ error: "Not found" }, 404, {
+        "Cross-Origin-Resource-Policy": "same-origin",
+      });
     }
 
     return handleStaticAsset(request, env);

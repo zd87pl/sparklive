@@ -117,6 +117,21 @@ body,
   color: var(--purple);
 }
 
+.pill-conn[data-conn="connected"] {
+  border-color: rgba(52, 211, 153, 0.55);
+  color: var(--green);
+}
+
+.pill-conn[data-conn="connecting"] {
+  border-color: rgba(251, 191, 36, 0.55);
+  color: var(--amber);
+}
+
+.pill-conn[data-conn="disconnected"] {
+  border-color: rgba(148, 163, 184, 0.35);
+  color: var(--muted);
+}
+
 /* Main Stage */
 .stage-area {
   position: relative;
@@ -256,6 +271,19 @@ body,
   font-weight: 600;
 }
 
+.metrics-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 6px;
+  padding-top: 6px;
+  border-top: 1px solid var(--border);
+}
+
+.metrics-actions .btn {
+  flex: 1;
+  text-align: center;
+}
+
 /* Controls Dock */
 .dock {
   display: flex;
@@ -266,6 +294,47 @@ body,
   border-top: 1px solid var(--border);
   backdrop-filter: blur(12px);
   z-index: 20;
+}
+
+.talk-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  width: 100%;
+  max-width: 980px;
+  margin: 0 auto;
+}
+
+.btn-talk {
+  min-width: 120px;
+  background: var(--green);
+  border-color: rgba(52, 211, 153, 0.9);
+  color: #031710;
+  font-weight: 700;
+}
+
+.btn-talk:hover {
+  background: #6ee7b7;
+}
+
+.btn-talk.btn-active {
+  background: rgba(251, 113, 133, 0.2);
+  border-color: rgba(251, 113, 133, 0.65);
+  color: #fecdd3;
+}
+
+.btn-ptt {
+  min-width: 132px;
+  border-color: var(--accent);
+  color: var(--accent);
+  touch-action: none;
+  user-select: none;
+}
+
+.btn-ptt[hidden] {
+  display: none;
 }
 
 .input-row {

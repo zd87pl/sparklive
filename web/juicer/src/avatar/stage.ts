@@ -4,7 +4,7 @@
 //   - Asset URL resolution (?asset= or VITE_AVATAR_ASSET_URL, default /api/assets/juicer-avatar.zip)
 //   - Download & load progress reporting
 //   - Graceful fallback status UI + live ARKit-52 driven 2D preview canvas when asset/WebGL is absent
-//   - Per-frame FPS & frameMs sampling loop
+//   - Honest per-frame FPS & frameMs sampling (never clamps to 0.1 ms / never emits 10000 fps)
 
 import { GaussianSplatRenderer } from "@myned-ai/gsplat-flame-avatar-renderer";
 import type { GazeOffset, NeckPoseOverride, Wav2ArkitLipSync } from "../lipsync/wav2arkit";
@@ -53,7 +53,9 @@ export interface StageCallbacks {
     fps: number;
     frameMs: number;
     lipsyncOffsetMs: number;
+    schedulerJitterMs: number;
     lipsyncEngine: "onnx-webgpu" | "onnx-wasm" | "dsp-fallback";
+    lastInferenceMs: number;
     avatarLoaded: boolean;
     chatState: ChatState;
     jawOpen: number;
@@ -97,10 +99,9 @@ export class AvatarStage {
 
   private rafId: number | null = null;
   private lastFrameTs = 0;
-  private fpsEma = 0;
   private lastExpression: Record<string, number> = {};
   private lastGaze: GazeOffset = { yawDeg: 0, pitchDeg: 0 };
-  private lastNeck: NeckPoseOverride = { neck: [0, 0, 0] };
+  private lastNeck: NeckPoseOverride = { neck: [0, 0, 0], rotation: [0, 0, 0] };
   private disposed = false;
 
   constructor(
@@ -126,6 +127,10 @@ export class AvatarStage {
       progress: this.progress,
       message: this.message,
     };
+  }
+
+  public getLatestExpressions(): Record<string, number> {
+    return this.lastExpression;
   }
 
   public async init(): Promise<void> {
@@ -216,10 +221,7 @@ export class AvatarStage {
       }
       const buf = new Uint8Array(await resp.arrayBuffer());
       // Validate PK ZIP signature bytes ('P', 'K', 0x03, 0x04)
-      if (buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b) {
-        return true;
-      }
-      return false;
+      return buf.length >= 2 && buf[0] === 0x50 && buf[1] === 0x4b;
     } catch {
       return false;
     }
@@ -234,14 +236,15 @@ export class AvatarStage {
   }
 
   private startLoop(): void {
-    this.lastFrameTs = performance.now();
+    // Wait for the first rAF timestamp before emitting frame metrics so we never
+    // subtract mismatched clocks or divide by 0.1 ms (10000 fps bug).
+    this.lastFrameTs = 0;
+
     const tick = (now: number) => {
       if (this.disposed) return;
 
-      const frameMs = Math.max(0.1, now - this.lastFrameTs);
-      this.lastFrameTs = now;
-      const instantFps = 1000 / frameMs;
-      this.fpsEma = this.fpsEma === 0 ? instantFps : this.fpsEma * 0.85 + instantFps * 0.15;
+      const chatState = this.callbacks.getChatState();
+      this.lipSync.setChatState(chatState);
 
       const clockSec = this.callbacks.getClockSec();
       const sample = this.lipSync.sample(clockSec);
@@ -249,21 +252,26 @@ export class AvatarStage {
       this.lastGaze = this.lipSync.getGazeOffset();
       this.lastNeck = this.lipSync.getNeckPose();
 
-      const chatState = this.callbacks.getChatState();
-
       if (!this.avatarLoaded) {
         this.drawFallbackAvatar(sample.expressions, this.lastGaze, this.lastNeck, chatState);
       }
 
-      this.callbacks.onFrame({
-        fps: Number(this.fpsEma.toFixed(2)),
-        frameMs: Number(frameMs.toFixed(2)),
-        lipsyncOffsetMs: sample.lipsyncOffsetMs,
-        lipsyncEngine: sample.engine,
-        avatarLoaded: this.avatarLoaded,
-        chatState,
-        jawOpen: Number(sample.jawOpen.toFixed(4)),
-      });
+      if (this.lastFrameTs > 0 && now > this.lastFrameTs) {
+        const frameMs = now - this.lastFrameTs;
+        const honestFps = frameMs > 0 ? 1000 / frameMs : 0;
+        this.callbacks.onFrame({
+          fps: Number(honestFps.toFixed(2)),
+          frameMs: Number(frameMs.toFixed(2)),
+          lipsyncOffsetMs: sample.schedulerJitterMs,
+          schedulerJitterMs: sample.schedulerJitterMs,
+          lipsyncEngine: sample.engine,
+          lastInferenceMs: sample.lastInferenceMs,
+          avatarLoaded: this.avatarLoaded,
+          chatState,
+          jawOpen: Number(sample.jawOpen.toFixed(4)),
+        });
+      }
+      this.lastFrameTs = now;
 
       this.rafId = window.requestAnimationFrame(tick);
     };
@@ -271,13 +279,13 @@ export class AvatarStage {
   }
 
   /**
-   * Clean 2D neural-style avatar silhouette driven live by the exact same 52 ARKit
-   * blendshapes, gaze offset, and idle head motion while juicer-avatar.zip is absent.
+   * 2D neural-style avatar silhouette driven live by the exact same 52 ARKit
+   * blendshapes, gaze offset, head nods, and torso breathing while juicer-avatar.zip is absent.
    */
   private drawFallbackAvatar(
     expr: Record<string, number>,
     gaze: GazeOffset,
-    neck: NeckPoseOverride,
+    pose: NeckPoseOverride,
     state: ChatState
   ): void {
     const canvas = this.fallbackCanvas;
@@ -298,8 +306,14 @@ export class AvatarStage {
     const w = rect.width;
     const h = rect.height;
 
-    // Deep subtle ambient background
-    const bg = ctx.createRadialGradient(w * 0.5, h * 0.42, 16, w * 0.5, h * 0.45, Math.max(w, h) * 0.7);
+    const bg = ctx.createRadialGradient(
+      w * 0.5,
+      h * 0.42,
+      16,
+      w * 0.5,
+      h * 0.45,
+      Math.max(w, h) * 0.7
+    );
     const stateTint =
       state === "Responding"
         ? "rgba(56, 189, 248, 0.22)"
@@ -317,11 +331,12 @@ export class AvatarStage {
     const cy = h * 0.48;
     const scale = Math.min(w, h) * 0.28;
 
-    const yaw = neck.neck[1] * 28;
-    const pitch = neck.neck[0] * 28;
-    const roll = neck.neck[2];
+    const rootBreathY = pose.rotation[0] * 180;
+    const yaw = (pose.neck[1] + pose.rotation[1] * 0.5) * 32;
+    const pitch = (pose.neck[0] + pose.rotation[0] * 0.6) * 34;
+    const roll = pose.neck[2] + pose.rotation[2] * 0.4;
 
-    ctx.translate(cx + yaw * 0.6, cy + pitch * 0.6);
+    ctx.translate(cx + yaw * 0.55, cy + pitch * 0.55 + rootBreathY * 0.3);
     ctx.rotate(roll);
 
     // Subtle Gaussian halo ring
@@ -339,7 +354,14 @@ export class AvatarStage {
     ctx.stroke();
 
     // Stylized head silhouette
-    const headGrad = ctx.createRadialGradient(-scale * 0.22, -scale * 0.35, scale * 0.1, 0, 0, scale * 1.05);
+    const headGrad = ctx.createRadialGradient(
+      -scale * 0.22,
+      -scale * 0.35,
+      scale * 0.1,
+      0,
+      0,
+      scale * 1.05
+    );
     headGrad.addColorStop(0, "#1e293b");
     headGrad.addColorStop(0.65, "#111827");
     headGrad.addColorStop(1, "#0b1120");
@@ -351,9 +373,10 @@ export class AvatarStage {
     ctx.lineWidth = 1.4;
     ctx.stroke();
 
-    // Eyes driven by blink + gaze offset
+    // Eyes driven by blink, eyeSquint, browInner/OuterUp, and gaze offset
     const blink = Math.max(expr.eyeBlinkLeft ?? 0, expr.eyeBlinkRight ?? 0);
-    const eyeOpen = Math.max(0.08, 1 - blink);
+    const squint = Math.max(expr.eyeSquintLeft ?? 0, expr.eyeSquintRight ?? 0);
+    const eyeOpen = Math.max(0.06, 1 - blink - squint * 0.18);
     const eyeOffsetX = scale * 0.27;
     const eyeY = -scale * 0.14;
     const gazeDx = gaze.yawDeg * (scale * 0.009);
@@ -361,22 +384,25 @@ export class AvatarStage {
 
     for (const side of [-1, 1]) {
       const ex = side * eyeOffsetX;
-      // Eyebrow accent
-      const browLift = (expr.browInnerUp ?? 0) * scale * 0.09;
+      const browInner = (expr.browInnerUp ?? 0) * scale * 0.1;
+      const browOuter =
+        (side < 0 ? expr.browOuterUpLeft ?? 0 : expr.browOuterUpRight ?? 0) * scale * 0.09;
+      const innerX = side < 0 ? ex + scale * 0.12 : ex - scale * 0.12;
+      const outerX = side < 0 ? ex - scale * 0.12 : ex + scale * 0.12;
+
       ctx.beginPath();
-      ctx.moveTo(ex - scale * 0.12, eyeY - scale * 0.17 - browLift * 0.7);
+      ctx.moveTo(outerX, eyeY - scale * 0.17 - browOuter);
       ctx.quadraticCurveTo(
         ex,
-        eyeY - scale * 0.22 - browLift,
-        ex + scale * 0.12,
-        eyeY - scale * 0.16 - browLift * 0.5
+        eyeY - scale * 0.22 - (browInner + browOuter) * 0.55,
+        innerX,
+        eyeY - scale * 0.16 - browInner
       );
-      ctx.strokeStyle = "rgba(203, 213, 225, 0.65)";
+      ctx.strokeStyle = "rgba(203, 213, 225, 0.68)";
       ctx.lineWidth = Math.max(2, scale * 0.025);
       ctx.lineCap = "round";
       ctx.stroke();
 
-      // Eye opening
       ctx.beginPath();
       ctx.ellipse(ex, eyeY, scale * 0.1, scale * 0.062 * eyeOpen, 0, 0, Math.PI * 2);
       ctx.fillStyle = "rgba(226, 232, 240, 0.14)";
@@ -390,22 +416,38 @@ export class AvatarStage {
       }
     }
 
-    // Mouth driven by jawOpen, mouthFunnel, mouthSmileLeft/Right
+    // Mouth driven by jawOpen, mouthClose, mouthPress, mouthFunnel, mouthPucker, mouthSmile, mouthRollLower
     const jaw = expr.jawOpen ?? 0;
-    const smile = ((expr.mouthSmileLeft ?? 0) + (expr.mouthSmileRight ?? 0)) * 0.5;
-    const funnel = expr.mouthFunnel ?? 0;
-    const mouthY = scale * 0.34;
-    const mouthW = scale * (0.24 - funnel * 0.08 + smile * 0.06);
-    const mouthH = scale * (0.02 + jaw * 0.21);
+    const close = expr.mouthClose ?? 0;
+    const press = 0.5 * ((expr.mouthPressLeft ?? 0) + (expr.mouthPressRight ?? 0));
+    const smile = 0.5 * ((expr.mouthSmileLeft ?? 0) + (expr.mouthSmileRight ?? 0));
+    const funnel = Math.max(expr.mouthFunnel ?? 0, expr.mouthPucker ?? 0);
+    const rollLower = expr.mouthRollLower ?? 0;
 
-    ctx.beginPath();
-    ctx.ellipse(0, mouthY + jaw * scale * 0.04, mouthW, mouthH, 0, 0, Math.PI * 2);
-    ctx.fillStyle = jaw > 0.08 ? "rgba(15, 23, 42, 0.92)" : "rgba(56, 189, 248, 0.35)";
-    ctx.fill();
-    ctx.strokeStyle =
-      jaw > 0.08 ? "rgba(56, 189, 248, 0.85)" : "rgba(148, 163, 184, 0.65)";
-    ctx.lineWidth = Math.max(2, scale * 0.022);
-    ctx.stroke();
+    const mouthY = scale * 0.34;
+    const mouthW = scale * (0.23 - funnel * 0.09 + smile * 0.08 - press * 0.02);
+    const effectiveOpen = Math.max(0, jaw * (1 - close * 0.85));
+    const mouthH = scale * (0.015 + effectiveOpen * 0.19);
+
+    if (effectiveOpen < 0.045 && (press > 0.18 || rollLower > 0.18 || smile > 0.05)) {
+      ctx.beginPath();
+      const cornerLift = smile * scale * 0.07;
+      ctx.moveTo(-mouthW, mouthY - cornerLift);
+      ctx.quadraticCurveTo(0, mouthY + cornerLift * 0.35 + rollLower * scale * 0.02, mouthW, mouthY - cornerLift);
+      ctx.strokeStyle = press > 0.2 ? "rgba(226, 232, 240, 0.78)" : "rgba(148, 163, 184, 0.72)";
+      ctx.lineWidth = Math.max(2, scale * (0.024 + press * 0.015));
+      ctx.lineCap = "round";
+      ctx.stroke();
+    } else {
+      ctx.beginPath();
+      ctx.ellipse(0, mouthY + effectiveOpen * scale * 0.035, mouthW, mouthH, 0, 0, Math.PI * 2);
+      ctx.fillStyle = effectiveOpen > 0.06 ? "rgba(15, 23, 42, 0.92)" : "rgba(56, 189, 248, 0.35)";
+      ctx.fill();
+      ctx.strokeStyle =
+        effectiveOpen > 0.06 ? "rgba(56, 189, 248, 0.85)" : "rgba(148, 163, 184, 0.65)";
+      ctx.lineWidth = Math.max(2, scale * 0.022);
+      ctx.stroke();
+    }
 
     ctx.restore();
   }

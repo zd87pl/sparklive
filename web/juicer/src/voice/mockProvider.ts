@@ -3,24 +3,34 @@
 // synthesized 16 kHz speech-like PCM routed through WebAudio + Wav2ArkitLipSync.
 
 import type { Wav2ArkitLipSync } from "../lipsync/wav2arkit";
-import { AudioPipeline, LIPSYNC_SAMPLE_RATE, synthesizeSpeechLikePcm } from "./audioPipeline";
-import type { VoiceProvider, VoiceProviderCallbacks } from "./types";
+import {
+  AudioPipeline,
+  LIPSYNC_SAMPLE_RATE,
+  synthesizeSpeechLikePcm,
+} from "./audioPipeline";
+import type {
+  ConnectionState,
+  SessionTimeouts,
+  VoiceProvider,
+  VoiceProviderCallbacks,
+} from "./types";
 
 const POLISH_REPLIES = [
-  "Cześć! Działam w trybie lokalnym mock i renderuję twarz 3D Gaussian Splat prosto w przeglądarce. Synchronizacja ust i przerwanie mowy są już gotowe!",
+  "Cześć! Działam w trybie lokalnym mock i renderuję twarz 3D Gaussian Splat prosto w przeglądarce. Jak się masz?",
   "Wszystko śmiga na zegarze WebAudio 16 kHz. Kiedy przełączysz klucz XAI_API_KEY na Workerze, od razu przejdę na prawdziwy strumień Grok Voice!",
-  "Jasne! Najpierw używam szybkiego fallbacku DSP o opóźnieniu poniżej 20 ms, a po załadowaniu modelu ONNX mogę przejść na WebGPU albo WASM.",
-  "Gdy tylko klikniesz Interrupt, wciśniesz spację albo zaczniesz mówić, natychmiast zatrzymuję audio i wracam do stanu słuchania.",
+  "Jasne! Najpierw używam wielopasmowego fallbacku DSP, a po załadowaniu modelu wav2arkit_q4.onnx przechodzę na WebGPU albo WASM.",
+  "Gdy tylko klikniesz Interrupt, wciśniesz spację albo zaczniesz mówić, natychmiast zatrzymuję audio i wracam do słuchania.",
 ];
 
 const ENGLISH_REPLIES = [
-  "Hey! I'm Juicer running on the local mock voice provider with real 16 kHz WebAudio PCM driving ARKit blendshapes right in your browser.",
-  "My architecture pairs a stateless Cloudflare Worker proxy with @myned-ai/gsplat-flame-avatar-renderer and swappable voice providers. Set XAI_API_KEY to go live on Grok Voice!",
-  "Right now DSP formant lip-sync keeps mouth timing under 20 milliseconds immediately, and wav2arkit_cpu.onnx upgrades seamlessly via WebGPU or WASM when available.",
-  "Interruption is wired straight into WebAudio: hit Interrupt, press Space, or speak over me and I'll flush every pending audio buffer and snap back to Listening.",
+  "Hey! I'm Juicer running on the local mock voice provider with real 16 kHz WebAudio PCM driving ARKit blendshapes. Ready to test?",
+  "My architecture pairs a stateless Cloudflare Worker proxy with @myned-ai/gsplat-flame-avatar-renderer and swappable voice providers.",
+  "Multi-band DSP formant lip-sync keeps shapes natural right away, and wav2arkit_q4.onnx upgrades seamlessly via WebGPU or WASM.",
+  "Interruption is wired straight into WebAudio output silence measurement: hit Interrupt, press Space, or speak over me anytime.",
 ];
 
-const POLISH_HINT_RE = /[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]|\b(cześć|czesc|jak|dzięki|dzieki|jest|opowiedz|wyjaśnij|wyjasnij|co|gdzie|kiedy|juicer.*masz)\b/i;
+const POLISH_HINT_RE =
+  /[ąćęłńóśźżĄĆĘŁŃÓŚŹŻ]|\b(cześć|czesc|jak|dzięki|dzieki|jest|opowiedz|wyjaśnij|wyjasnij|co|gdzie|kiedy|juicer.*masz)\b/i;
 
 export class MockVoiceProvider implements VoiceProvider {
   public readonly id = "mock" as const;
@@ -30,14 +40,18 @@ export class MockVoiceProvider implements VoiceProvider {
   private readonly lipSync: Wav2ArkitLipSync;
   private readonly callbacks: VoiceProviderCallbacks;
 
+  private connected = false;
+  private connectedAtMs = 0;
   private speechApiEnabled = false;
+  private pushToTalkMode = false;
   private turnSeq = 0;
   private replyIdxPl = 0;
   private replyIdxEn = 0;
 
   private activeTurnId: number | null = null;
   private activeTurnStartMs = 0;
-  private activeFirstAudioMs: number | null = null;
+  private activeLatencyMs: number | null = null;
+  private activeLatencyMethod = "none";
   private activeInterrupted = false;
   private chunkTimers: number[] = [];
 
@@ -51,16 +65,39 @@ export class MockVoiceProvider implements VoiceProvider {
     this.callbacks = callbacks;
   }
 
+  public isConnected(): boolean {
+    return this.connected;
+  }
+
+  public getSessionElapsedSec(): number {
+    if (!this.connected || this.connectedAtMs === 0) return 0;
+    return Math.max(0, (performance.now() - this.connectedAtMs) / 1000);
+  }
+
+  public setTimeouts(_timeouts: SessionTimeouts): void {
+    // Mock voice has $0 cost; timeout UI still managed consistently in main.ts.
+  }
+
   public async connect(): Promise<void> {
+    if (this.connected) return;
+    this.connected = true;
+    this.connectedAtMs = performance.now();
+    this.notifyConnection("connected", "Mock voice ready (bilingual PL/EN, synthesized 16 kHz PCM)");
     this.callbacks.onStateChange("Idle");
     this.callbacks.onStatus("Mock voice ready (bilingual PL/EN, synthesized 16 kHz PCM)");
   }
 
-  public disconnect(): void {
+  public disconnect(reason = "Disconnected ($0 idle)"): void {
     this.cancelTimers();
+    this.audio.stopMic();
     this.audio.stopAll();
     this.stopSpeechSynthesis();
+    this.connected = false;
+    this.connectedAtMs = 0;
+    this.activeTurnId = null;
     this.callbacks.onStateChange("Idle");
+    this.notifyConnection("disconnected", reason);
+    this.callbacks.onStatus(reason);
   }
 
   public setSpeechApiEnabled(enabled: boolean): void {
@@ -68,21 +105,36 @@ export class MockVoiceProvider implements VoiceProvider {
     if (!enabled) this.stopSpeechSynthesis();
   }
 
+  public setPushToTalkMode(enabled: boolean): void {
+    this.pushToTalkMode = enabled;
+  }
+
+  public commitPushToTalk(): void {
+    if (!this.pushToTalkMode) return;
+    this.audio.stopMic();
+    void this.sendText("Push-to-talk audio check.");
+  }
+
   public isMicActive(): boolean {
     return this.audio.isMicRunning();
   }
 
   public async startMic(): Promise<void> {
+    if (!this.connected) await this.connect();
     await this.audio.startMic({
       vadThreshold: 0.055,
-      onVadSpeechStart: () => {
+      onVadSpeechStart: (onsetMs) => {
         if (this.activeTurnId !== null) {
-          this.interrupt();
+          void this.interrupt(onsetMs);
         }
       },
     });
     this.callbacks.onStateChange("Listening");
-    this.callbacks.onStatus("Mic listening (VAD barge-in active)");
+    this.callbacks.onStatus(
+      this.pushToTalkMode
+        ? "Push-to-Talk active (release to send)"
+        : "Mic listening (VAD barge-in active)"
+    );
   }
 
   public stopMic(): void {
@@ -93,20 +145,26 @@ export class MockVoiceProvider implements VoiceProvider {
     this.callbacks.onStatus("Mic stopped");
   }
 
+  public async sendAudioTurn(_pcm16kBase64: string, _sampleRate = LIPSYNC_SAMPLE_RATE): Promise<void> {
+    if (!this.connected) await this.connect();
+    await this.sendText("Test audio turn received — verifying honest latency and lip-sync.");
+  }
+
   public async sendText(text: string): Promise<void> {
     const trimmed = text.trim();
     if (!trimmed) return;
+    if (!this.connected) await this.connect();
 
-    // Cancel any overlapping reply cleanly first.
     if (this.activeTurnId !== null) {
-      this.interrupt();
+      await this.interrupt();
     }
 
     const turnId = ++this.turnSeq;
     const turnStartMs = performance.now();
     this.activeTurnId = turnId;
     this.activeTurnStartMs = turnStartMs;
-    this.activeFirstAudioMs = null;
+    this.activeLatencyMs = null;
+    this.activeLatencyMethod = "none";
     this.activeInterrupted = false;
 
     this.callbacks.onUserTranscript(trimmed);
@@ -115,7 +173,6 @@ export class MockVoiceProvider implements VoiceProvider {
     const reply = this.pickReply(trimmed);
     const pcm = synthesizeSpeechLikePcm(reply, LIPSYNC_SAMPLE_RATE);
 
-    // Brief realistic thinking tick before first audio chunk.
     const thinkDelayMs = 45;
     await new Promise<void>((resolve) => {
       const id = window.setTimeout(resolve, thinkDelayMs);
@@ -128,14 +185,15 @@ export class MockVoiceProvider implements VoiceProvider {
 
     this.callbacks.onStateChange("Responding");
     this.callbacks.onAssistantText(reply, true);
+    this.lipSync.feedTranscriptHint(reply);
 
     if (this.speechApiEnabled && typeof window.speechSynthesis !== "undefined") {
       this.speakWithBrowserApi(reply);
     }
 
-    // Stream PCM in 200 ms chunks so barge-in can abort cleanly mid-utterance.
     const chunkSamples = Math.floor(LIPSYNC_SAMPLE_RATE * 0.2);
     const totalChunks = Math.ceil(pcm.length / chunkSamples);
+    let firstStartSec: number | null = null;
 
     for (let i = 0; i < totalChunks; i++) {
       if (this.activeTurnId !== turnId || this.activeInterrupted) {
@@ -144,71 +202,72 @@ export class MockVoiceProvider implements VoiceProvider {
       const start = i * chunkSamples;
       const end = Math.min(pcm.length, start + chunkSamples);
       const chunk = pcm.subarray(start, end);
+      const scheduledSec = this.audio.enqueuePcm16k(chunk);
+      if (firstStartSec === null) firstStartSec = scheduledSec;
+    }
 
-      this.audio.enqueuePcm16k(chunk);
-
-      if (this.activeFirstAudioMs === null) {
-        this.activeFirstAudioMs = performance.now();
-      }
+    if (firstStartSec !== null) {
+      void this.audio
+        .waitForFirstAudibleFrame(firstStartSec, this.activeTurnStartMs)
+        .then((res) => {
+          if (this.activeTurnId !== turnId) return;
+          this.activeLatencyMs = res.latencyMs;
+          this.activeLatencyMethod = res.method;
+        });
     }
 
     const durationMs = Math.round((pcm.length / LIPSYNC_SAMPLE_RATE) * 1000);
     const finishId = window.setTimeout(() => {
       if (this.activeTurnId !== turnId || this.activeInterrupted) return;
-      const responseLatencyMs =
-        this.activeFirstAudioMs !== null
-          ? Number((this.activeFirstAudioMs - this.activeTurnStartMs).toFixed(2))
-          : null;
       this.activeTurnId = null;
+      const jitter = this.lipSync.getLastOffsetMs();
       this.callbacks.onStateChange(this.audio.isMicRunning() ? "Listening" : "Idle");
       this.callbacks.onTurnComplete({
         provider: this.id,
-        responseLatencyMs,
+        responseLatencyMs: this.activeLatencyMs,
+        responseLatencyMethod: this.activeLatencyMethod,
         bargeInMs: null,
-        lipsyncOffsetMs: this.lipSync.getLastOffsetMs(),
+        lipsyncOffsetMs: jitter,
+        schedulerJitterMs: jitter,
         interrupted: false,
       });
-    }, durationMs + 40);
+    }, durationMs + 60);
     this.chunkTimers.push(finishId);
   }
 
-  public interrupt(): number {
-    const t0 = performance.now();
+  public async interrupt(userSpeechOnsetMs?: number): Promise<number | null> {
+    const onsetMs = typeof userSpeechOnsetMs === "number" ? userSpeechOnsetMs : performance.now();
     this.cancelTimers();
     this.stopSpeechSynthesis();
     this.audio.stopAll();
-    const bargeInMs = Number((performance.now() - t0).toFixed(2));
 
-    const hadActiveTurn = this.activeTurnId !== null;
-    const responseLatencyMs =
-      this.activeFirstAudioMs !== null
-        ? Number((this.activeFirstAudioMs - this.activeTurnStartMs).toFixed(2))
-        : null;
+    const responseLatencyMs = this.activeLatencyMs;
+    const responseLatencyMethod = this.activeLatencyMethod;
+    const jitter = this.lipSync.getLastOffsetMs();
 
     this.activeInterrupted = true;
     this.activeTurnId = null;
     this.callbacks.onStateChange("Listening");
 
-    if (hadActiveTurn) {
-      this.callbacks.onTurnComplete({
-        provider: this.id,
-        responseLatencyMs,
-        bargeInMs,
-        lipsyncOffsetMs: this.lipSync.getLastOffsetMs(),
-        interrupted: true,
-      });
-    } else {
-      // Record manual barge-in stop measurement even if triggered between turns.
-      this.callbacks.onTurnComplete({
-        provider: this.id,
-        responseLatencyMs: null,
-        bargeInMs,
-        lipsyncOffsetMs: 0,
-        interrupted: true,
-      });
-    }
+    // Measure actual output AnalyserNode RMS dropping below 0.003 (NOT JS stopAll time).
+    const silence = await this.audio.measureOutputSilenceMs(onsetMs);
 
-    return bargeInMs;
+    this.callbacks.onTurnComplete({
+      provider: this.id,
+      responseLatencyMs,
+      responseLatencyMethod,
+      bargeInMs: silence.bargeInMs,
+      bargeInMethod: silence.method,
+      lipsyncOffsetMs: jitter,
+      schedulerJitterMs: jitter,
+      interrupted: true,
+    });
+
+    return silence.bargeInMs;
+  }
+
+  private notifyConnection(state: ConnectionState, reason?: string): void {
+    this.callbacks.onConnectionChange?.(state, reason);
   }
 
   private pickReply(input: string): string {

@@ -1,12 +1,37 @@
 // SPDX-License-Identifier: Apache-2.0
 // SparkLive Cloud & Browser Avatar (Juicer) entrypoint.
+//
+// Phase 1.1:
+//   - Starts DISCONNECTED ($0 idle cost) with prominent Talk button + Push-to-Talk mode toggle.
+//   - Auto-disconnects on 60 s silence (?idleTimeoutSec=), 10 min hard limit (?maxSessionSec=),
+//     document visibilitychange -> "hidden", pagehide, and beforeunload.
+//   - Lazy-loads quantized /api/assets/wav2arkit_q4.onnx in background AFTER stage init
+//     with Cache API persistence ("sparklive-models-v1") and weak-device DSP guard.
+//   - Honest FPS, honest barge-in (onset -> output RMS < 0.003), honest response latency,
+//     A/V cross-correlation playTestAudio(url), and mobile Export/Copy Metrics JSON buttons.
 
 import { AvatarStage } from "./avatar/stage";
-import { Wav2ArkitLipSync } from "./lipsync/wav2arkit";
-import { MetricsRecorder, type ChatState } from "./metrics";
-import { AudioPipeline } from "./voice/audioPipeline";
+import {
+  Wav2ArkitLipSync,
+  resolveOnnxModelUrl,
+  shouldAutoLoadOnnx,
+} from "./lipsync/wav2arkit";
+import {
+  MetricsRecorder,
+  computeAvCrossCorrelation,
+  type AvCrossCorrelation,
+  type AvSample,
+  type ChatState,
+  type MetricsSummary,
+} from "./metrics";
+import { AudioPipeline, LIPSYNC_SAMPLE_RATE } from "./voice/audioPipeline";
 import { MockVoiceProvider } from "./voice/mockProvider";
-import type { TurnMetricsEvent, VoiceProvider, VoiceProviderId } from "./voice/types";
+import type {
+  ConnectionState,
+  TurnMetricsEvent,
+  VoiceProvider,
+  VoiceProviderId,
+} from "./voice/types";
 import { XaiRealtimeVoiceProvider } from "./voice/xaiProvider";
 
 interface HealthResponse {
@@ -18,14 +43,34 @@ interface HealthResponse {
   fallbackModels?: string[];
 }
 
+interface PlayTestAudioResult {
+  sampleCount: number;
+  durationMs: number;
+  crossCorrelation: AvCrossCorrelation;
+  samples: AvSample[];
+}
+
 interface SparkLiveAppApi {
+  connect: () => Promise<void>;
+  disconnect: (reason?: string) => void;
   triggerUserTurn: (text: string) => Promise<void>;
-  triggerBargeIn: () => number;
+  sendAudioTurn: (pcm16kBase64: string, sampleRate?: number) => Promise<void>;
+  playTestAudio: (url: string) => Promise<PlayTestAudioResult>;
+  triggerBargeIn: (userSpeechOnsetMs?: number) => Promise<number | null>;
   getRawJsonl: () => string;
+  getMetricsReport: () => string;
+  getMetricsSummary: () => MetricsSummary;
   getStatus: () => {
     provider: VoiceProviderId;
+    connected: boolean;
+    connectionState: ConnectionState;
+    sessionElapsedSec: number;
+    idleTimeoutSec: number;
+    maxSessionSec: number;
     chatState: ChatState;
     lipsyncEngine: string;
+    lastInferenceMs: number;
+    modelCacheHit: boolean;
     avatarLoaded: boolean;
     webgl2Supported: boolean;
     assetUrl: string;
@@ -42,14 +87,26 @@ declare global {
   }
 }
 
+function parsePositiveParam(params: URLSearchParams, name: string, fallback: number): number {
+  const raw = params.get(name);
+  if (!raw) return fallback;
+  const parsed = Number.parseFloat(raw);
+  return Number.isFinite(parsed) && parsed > 0 ? parsed : fallback;
+}
+
+function formatTimer(sec: number): string {
+  const clamped = Math.max(0, Math.floor(sec));
+  const m = Math.floor(clamped / 60);
+  const s = clamped % 60;
+  return `${String(m).padStart(2, "0")}:${String(s).padStart(2, "0")}`;
+}
+
 const params = new URLSearchParams(window.location.search);
 const metricsEnabledByQuery = params.get("metrics") === "1";
 const providerOverride = params.get("provider")?.toLowerCase() as VoiceProviderId | undefined;
-const lipsyncOverride = params.get("lipsync")?.toLowerCase();
-const onnxModelUrl =
-  params.get("onnx")?.trim() ||
-  (import.meta.env.VITE_WAV2ARKIT_MODEL_URL as string | undefined)?.trim() ||
-  "/api/assets/wav2arkit_cpu.onnx";
+const idleTimeoutSec = parsePositiveParam(params, "idleTimeoutSec", 60);
+const maxSessionSec = parsePositiveParam(params, "maxSessionSec", 600);
+const onnxModelUrl = resolveOnnxModelUrl();
 
 const appRoot = document.getElementById("app") as HTMLDivElement;
 appRoot.innerHTML = `
@@ -59,15 +116,16 @@ appRoot.innerHTML = `
         <span class="brand-dot" aria-hidden="true"></span>
         <div>
           <div class="brand-title">SparkLive · Juicer</div>
-          <div class="brand-sub">3DGS FLAME Avatar · Cloud &amp; Browser Phase 1</div>
+          <div class="brand-sub">3DGS FLAME Avatar · Phase 1.1</div>
         </div>
       </div>
       <div class="pills">
+        <span class="pill pill-conn" id="pill-conn" data-conn="disconnected">Disconnected · 00:00</span>
         <span class="pill pill-state" id="pill-state" data-state="Idle">Idle</span>
         <span class="pill" id="pill-provider">Voice: mock</span>
         <span class="pill" id="pill-lipsync">Lip-Sync: dsp-fallback</span>
         <span class="pill" id="pill-fps">FPS: --</span>
-        <span class="pill" id="pill-offset">Offset: 0.0 ms</span>
+        <span class="pill" id="pill-offset">Jitter: 0.0 ms</span>
       </div>
     </header>
 
@@ -83,20 +141,36 @@ appRoot.innerHTML = `
       </div>
 
       <aside id="metrics-panel" class="metrics-panel" ${metricsEnabledByQuery ? "" : "hidden"}>
+        <div class="metrics-row"><span class="metrics-label">Connection</span><span class="metrics-val" id="m-conn">disconnected</span></div>
         <div class="metrics-row"><span class="metrics-label">Provider</span><span class="metrics-val" id="m-provider">mock</span></div>
         <div class="metrics-row"><span class="metrics-label">Lip-Sync Engine</span><span class="metrics-val" id="m-engine">dsp-fallback</span></div>
+        <div class="metrics-row"><span class="metrics-label">Inference</span><span class="metrics-val" id="m-infer">--</span></div>
         <div class="metrics-row"><span class="metrics-label">3DGS Loaded</span><span class="metrics-val" id="m-avatar">false</span></div>
         <div class="metrics-row"><span class="metrics-label">FPS / Frame</span><span class="metrics-val" id="m-fps">--</span></div>
-        <div class="metrics-row"><span class="metrics-label">Lip-Sync Offset</span><span class="metrics-val" id="m-offset">0.0 ms</span></div>
+        <div class="metrics-row"><span class="metrics-label">Sched. Jitter</span><span class="metrics-val" id="m-offset">0.0 ms</span></div>
+        <div class="metrics-row"><span class="metrics-label">A/V Offset</span><span class="metrics-val" id="m-av-offset">not measured</span></div>
         <div class="metrics-row"><span class="metrics-label">Response Latency</span><span class="metrics-val" id="m-latency">--</span></div>
         <div class="metrics-row"><span class="metrics-label">Last Barge-In</span><span class="metrics-val" id="m-bargein">--</span></div>
         <div class="metrics-row"><span class="metrics-label">Recorded Rows</span><span class="metrics-val" id="m-rows">0</span></div>
+        <div class="metrics-actions">
+          <button type="button" class="btn btn-sm" id="btn-export-json">Export Metrics JSON</button>
+          <button type="button" class="btn btn-sm" id="btn-copy-json">Copy JSON</button>
+        </div>
       </aside>
 
       <div id="caption-box" class="caption-box" aria-live="polite"></div>
     </main>
 
     <footer class="dock">
+      <div class="talk-row">
+        <button type="button" class="btn btn-talk" id="btn-talk">Talk</button>
+        <button type="button" class="btn btn-ptt" id="btn-ptt" hidden>Hold to Talk</button>
+        <label class="toggle">
+          <input type="checkbox" id="toggle-ptt" />
+          Push-to-Talk
+        </label>
+        <button type="button" class="btn btn-danger" id="btn-interrupt">Interrupt</button>
+      </div>
       <form id="chat-form" class="input-row">
         <input
           id="text-input"
@@ -106,14 +180,12 @@ appRoot.innerHTML = `
           autocomplete="off"
         />
         <button type="submit" class="btn btn-primary" id="btn-send">Send</button>
-        <button type="button" class="btn btn-danger" id="btn-interrupt">Interrupt</button>
       </form>
       <div class="toolbar-row">
         <select id="select-provider" class="btn btn-sm" aria-label="Voice provider">
           <option value="xai">Voice: xAI (Ara)</option>
           <option value="mock">Voice: Mock</option>
         </select>
-        <button type="button" class="btn btn-sm" id="btn-mic">Mic Off</button>
         <button type="button" class="btn btn-sm" id="btn-prompt-pl">PL Prompt</button>
         <button type="button" class="btn btn-sm" id="btn-prompt-en">EN Prompt</button>
         <button type="button" class="btn btn-sm" id="btn-onnx">Load ONNX</button>
@@ -131,6 +203,7 @@ appRoot.innerHTML = `
   </div>
 `;
 
+const pillConn = document.getElementById("pill-conn") as HTMLSpanElement;
 const pillState = document.getElementById("pill-state") as HTMLSpanElement;
 const pillProvider = document.getElementById("pill-provider") as HTMLSpanElement;
 const pillLipsync = document.getElementById("pill-lipsync") as HTMLSpanElement;
@@ -144,20 +217,28 @@ const progressFill = document.getElementById("progress-fill") as HTMLDivElement;
 const captionBox = document.getElementById("caption-box") as HTMLDivElement;
 const metricsPanel = document.getElementById("metrics-panel") as HTMLElement;
 
+const mConn = document.getElementById("m-conn") as HTMLSpanElement;
 const mProvider = document.getElementById("m-provider") as HTMLSpanElement;
 const mEngine = document.getElementById("m-engine") as HTMLSpanElement;
+const mInfer = document.getElementById("m-infer") as HTMLSpanElement;
 const mAvatar = document.getElementById("m-avatar") as HTMLSpanElement;
 const mFps = document.getElementById("m-fps") as HTMLSpanElement;
 const mOffset = document.getElementById("m-offset") as HTMLSpanElement;
+const mAvOffset = document.getElementById("m-av-offset") as HTMLSpanElement;
 const mLatency = document.getElementById("m-latency") as HTMLSpanElement;
 const mBargeIn = document.getElementById("m-bargein") as HTMLSpanElement;
 const mRows = document.getElementById("m-rows") as HTMLSpanElement;
+const btnExportJson = document.getElementById("btn-export-json") as HTMLButtonElement;
+const btnCopyJson = document.getElementById("btn-copy-json") as HTMLButtonElement;
+
+const btnTalk = document.getElementById("btn-talk") as HTMLButtonElement;
+const btnPtt = document.getElementById("btn-ptt") as HTMLButtonElement;
+const togglePtt = document.getElementById("toggle-ptt") as HTMLInputElement;
+const btnInterrupt = document.getElementById("btn-interrupt") as HTMLButtonElement;
 
 const chatForm = document.getElementById("chat-form") as HTMLFormElement;
 const textInput = document.getElementById("text-input") as HTMLInputElement;
-const btnInterrupt = document.getElementById("btn-interrupt") as HTMLButtonElement;
 const selectProvider = document.getElementById("select-provider") as HTMLSelectElement;
-const btnMic = document.getElementById("btn-mic") as HTMLButtonElement;
 const btnPromptPl = document.getElementById("btn-prompt-pl") as HTMLButtonElement;
 const btnPromptEn = document.getElementById("btn-prompt-en") as HTMLButtonElement;
 const btnOnnx = document.getElementById("btn-onnx") as HTMLButtonElement;
@@ -170,6 +251,7 @@ const fallbackCanvas = document.getElementById("fallback-canvas") as HTMLCanvasE
 
 const metrics = new MetricsRecorder(metricsEnabledByQuery);
 let chatState: ChatState = "Idle";
+let connectionState: ConnectionState = "disconnected";
 let lastTurn: TurnMetricsEvent | null = null;
 let lastHudUpdateMs = 0;
 let liveAssistantEl: HTMLDivElement | null = null;
@@ -178,6 +260,37 @@ function setChatState(next: ChatState): void {
   chatState = next;
   pillState.textContent = next;
   pillState.dataset.state = next;
+}
+
+function updateConnectionUi(state: ConnectionState): void {
+  connectionState = state;
+  pillConn.dataset.conn = state;
+  mConn.textContent = state;
+  if (state === "connected") {
+    btnTalk.textContent = "End Call";
+    btnTalk.classList.add("btn-active");
+    btnTalk.disabled = false;
+  } else if (state === "connecting") {
+    btnTalk.textContent = "Connecting...";
+    btnTalk.classList.remove("btn-active");
+    btnTalk.disabled = true;
+  } else {
+    btnTalk.textContent = "Talk";
+    btnTalk.classList.remove("btn-active");
+    btnTalk.disabled = false;
+  }
+  refreshSessionTimerPill();
+}
+
+function refreshSessionTimerPill(): void {
+  const elapsed = activeProvider.getSessionElapsedSec();
+  if (connectionState === "connected") {
+    pillConn.textContent = `Live · ${formatTimer(elapsed)} / ${formatTimer(maxSessionSec)}`;
+  } else if (connectionState === "connecting") {
+    pillConn.textContent = "Connecting...";
+  } else {
+    pillConn.textContent = "Disconnected · 00:00";
+  }
 }
 
 function appendCaption(role: "user" | "assistant", text: string): HTMLDivElement {
@@ -213,6 +326,9 @@ function updateBanner(text: string, progress: number | null = null): void {
 const lipSync = new Wav2ArkitLipSync((engine, msg) => {
   pillLipsync.textContent = `Lip-Sync: ${engine}`;
   mEngine.textContent = engine;
+  if (engine !== "dsp-fallback") {
+    btnOnnx.textContent = engine;
+  }
   updateBanner(msg);
 });
 
@@ -220,6 +336,7 @@ const audio = new AudioPipeline(lipSync);
 
 const providerCallbacks = {
   onStateChange: (state: ChatState) => setChatState(state),
+  onConnectionChange: (state: ConnectionState) => updateConnectionUi(state),
   onUserTranscript: (text: string) => {
     liveAssistantEl = null;
     appendCaption("user", text);
@@ -243,38 +360,52 @@ const providerCallbacks = {
       mLatency.textContent = `${turn.responseLatencyMs.toFixed(1)} ms`;
     }
     if (turn.bargeInMs !== null) {
-      mBargeIn.textContent = `${turn.bargeInMs.toFixed(2)} ms`;
+      mBargeIn.textContent = `${turn.bargeInMs.toFixed(1)} ms`;
+    } else if (turn.interrupted && turn.bargeInMethod) {
+      mBargeIn.textContent = turn.bargeInMethod;
     }
     mRows.textContent = String(metrics.count().total);
   },
-  onStatus: (msg: string) => {
-    updateBanner(msg);
-  },
-  onError: (msg: string) => {
-    updateBanner(`Error: ${msg}`);
-  },
+  onStatus: (msg: string) => updateBanner(msg),
+  onError: (msg: string) => updateBanner(`Error: ${msg}`),
 };
 
-let activeProvider: VoiceProvider = new MockVoiceProvider(audio, lipSync, providerCallbacks);
+function createProvider(id: VoiceProviderId): VoiceProvider {
+  const instance =
+    id === "xai"
+      ? new XaiRealtimeVoiceProvider(audio, lipSync, providerCallbacks, params.get("xaiMode") === "proxy")
+      : new MockVoiceProvider(audio, lipSync, providerCallbacks);
+  instance.setTimeouts({ idleTimeoutSec, maxSessionSec });
+  instance.setSpeechApiEnabled(toggleSpeech.checked);
+  instance.setPushToTalkMode(togglePtt.checked);
+  return instance;
+}
+
+let activeProvider: VoiceProvider = createProvider("mock");
 
 async function setProvider(id: VoiceProviderId): Promise<void> {
-  activeProvider.disconnect();
-  if (id === "xai") {
-    const preferProxy = params.get("xaiMode") === "proxy";
-    activeProvider = new XaiRealtimeVoiceProvider(audio, lipSync, providerCallbacks, preferProxy);
-  } else {
-    activeProvider = new MockVoiceProvider(audio, lipSync, providerCallbacks);
+  if (activeProvider.isConnected()) {
+    activeProvider.disconnect("Switched voice provider");
   }
-  activeProvider.setSpeechApiEnabled(toggleSpeech.checked);
+  activeProvider = createProvider(id);
   pillProvider.textContent = `Voice: ${activeProvider.id}`;
   mProvider.textContent = activeProvider.id;
   selectProvider.value = activeProvider.id;
-  try {
-    await activeProvider.connect();
-  } catch (err) {
-    const msg = err instanceof Error ? err.message : String(err);
-    updateBanner(`Error: ${msg}`);
-  }
+  updateConnectionUi("disconnected");
+  updateBanner(
+    id === "xai"
+      ? "Disconnected ($0 idle). Click Talk to connect to Grok Voice."
+      : "Disconnected. Click Talk to start local mock voice."
+  );
+}
+
+async function connectActiveProvider(): Promise<void> {
+  audio.ensureContext();
+  await activeProvider.connect();
+}
+
+function disconnectActiveProvider(reason = "Disconnected ($0 idle)"): void {
+  activeProvider.disconnect(reason);
 }
 
 const stage = new AvatarStage(avatarContainer, fallbackCanvas, lipSync, {
@@ -291,11 +422,12 @@ const stage = new AvatarStage(avatarContainer, fallbackCanvas, lipSync, {
     if (now - lastHudUpdateMs >= 160) {
       lastHudUpdateMs = now;
       pillFps.textContent = `FPS: ${stats.fps.toFixed(0)}`;
-      pillOffset.textContent = `Offset: ${stats.lipsyncOffsetMs.toFixed(1)} ms`;
+      pillOffset.textContent = `Jitter: ${stats.schedulerJitterMs.toFixed(1)} ms`;
       pillLipsync.textContent = `Lip-Sync: ${stats.lipsyncEngine}`;
 
       mFps.textContent = `${stats.fps.toFixed(1)} / ${stats.frameMs.toFixed(1)} ms`;
-      mOffset.textContent = `${stats.lipsyncOffsetMs.toFixed(1)} ms`;
+      mOffset.textContent = `${stats.schedulerJitterMs.toFixed(1)} ms`;
+      mInfer.textContent = stats.lastInferenceMs > 0 ? `${stats.lastInferenceMs.toFixed(1)} ms` : "--";
       mEngine.textContent = stats.lipsyncEngine;
       mAvatar.textContent = String(stats.avatarLoaded);
       mRows.textContent = String(metrics.count().total);
@@ -316,17 +448,195 @@ async function detectHealth(): Promise<HealthResponse | null> {
 
 async function triggerUserTurn(text: string): Promise<void> {
   audio.ensureContext();
+  if (!activeProvider.isConnected()) {
+    await activeProvider.connect();
+  }
   await activeProvider.sendText(text);
 }
 
-function triggerBargeIn(): number {
+async function sendAudioTurn(pcm16kBase64: string, sampleRate = LIPSYNC_SAMPLE_RATE): Promise<void> {
   audio.ensureContext();
-  const ms = activeProvider.interrupt();
-  mBargeIn.textContent = `${ms.toFixed(2)} ms`;
+  if (!activeProvider.isConnected()) {
+    await activeProvider.connect();
+  }
+  await activeProvider.sendAudioTurn(pcm16kBase64, sampleRate);
+}
+
+async function triggerBargeIn(userSpeechOnsetMs?: number): Promise<number | null> {
+  audio.ensureContext();
+  const ms = await activeProvider.interrupt(userSpeechOnsetMs);
+  if (ms !== null) {
+    mBargeIn.textContent = `${ms.toFixed(1)} ms`;
+  }
   return ms;
 }
 
+/**
+ * Play a WAV/audio URL through AudioPipeline + Wav2ArkitLipSync and record 60 Hz
+ * { tMs, audioRms, jawOpen, mouthClose, mouthFunnel, mouthPucker, mouthSmile, mouthRollLower }
+ * samples for real A/V cross-correlation.
+ */
+async function playTestAudio(url: string): Promise<PlayTestAudioResult> {
+  audio.ensureContext();
+  const resp = await fetch(url);
+  if (!resp.ok) {
+    throw new Error(`HTTP ${resp.status} loading test audio ${url}`);
+  }
+  const buf = await resp.arrayBuffer();
+  const pcm16k = await audio.decodeAndResampleTo16k(buf);
+  const durationMs = Math.round((pcm16k.length / LIPSYNC_SAMPLE_RATE) * 1000);
+
+  const chunkSamples = Math.floor(LIPSYNC_SAMPLE_RATE * 0.2);
+  let firstStartSec = audio.getClockSec();
+  for (let i = 0; i < pcm16k.length; i += chunkSamples) {
+    const startSec = audio.enqueuePcm16k(
+      pcm16k.subarray(i, Math.min(pcm16k.length, i + chunkSamples))
+    );
+    if (i === 0) firstStartSec = startSec;
+  }
+
+  const audioSource: "analyser-rms" | "scheduled-pcm" = audio.isOutputContextRunning()
+    ? "analyser-rms"
+    : "scheduled-pcm";
+  const samples: AvSample[] = [];
+  const tStartMs = performance.now();
+  const endWaitMs = durationMs + 240;
+
+  await new Promise<void>((resolve) => {
+    const intervalId = window.setInterval(() => {
+      const elapsedMs = performance.now() - tStartMs;
+      let audioRms = 0;
+      if (audioSource === "analyser-rms") {
+        audioRms = audio.getOutputRms();
+      } else {
+        const relSec = audio.getClockSec() - firstStartSec;
+        const center = Math.floor(relSec * LIPSYNC_SAMPLE_RATE);
+        const halfWin = 256;
+        let sumSq = 0;
+        let count = 0;
+        for (let idx = Math.max(0, center - halfWin); idx < Math.min(pcm16k.length, center + halfWin); idx++) {
+          sumSq += pcm16k[idx] * pcm16k[idx];
+          count++;
+        }
+        audioRms = count > 0 ? Math.sqrt(sumSq / count) : 0;
+      }
+
+      const expr = stage.getLatestExpressions();
+      samples.push({
+        tMs: Number(elapsedMs.toFixed(2)),
+        audioRms: Number(audioRms.toFixed(5)),
+        jawOpen: Number((expr.jawOpen ?? 0).toFixed(4)),
+        mouthClose: Number((expr.mouthClose ?? 0).toFixed(4)),
+        mouthFunnel: Number((expr.mouthFunnel ?? 0).toFixed(4)),
+        mouthPucker: Number((expr.mouthPucker ?? 0).toFixed(4)),
+        mouthSmile: Number((0.5 * ((expr.mouthSmileLeft ?? 0) + (expr.mouthSmileRight ?? 0))).toFixed(4)),
+        mouthRollLower: Number((expr.mouthRollLower ?? 0).toFixed(4)),
+      });
+
+      if (elapsedMs >= endWaitMs) {
+        window.clearInterval(intervalId);
+        resolve();
+      }
+    }, 1000 / 60);
+  });
+
+  const crossCorrelation = computeAvCrossCorrelation(samples, audioSource);
+  metrics.recordAvRun(samples, crossCorrelation);
+  if (crossCorrelation.bestLagMs !== null) {
+    mAvOffset.textContent = `${crossCorrelation.bestLagMs.toFixed(1)} ms (r=${crossCorrelation.maxCorr?.toFixed(2)})`;
+  }
+
+  return {
+    sampleCount: samples.length,
+    durationMs,
+    crossCorrelation,
+    samples,
+  };
+}
+
+function getStatusSnapshot() {
+  const s = stage.getStatus();
+  return {
+    provider: activeProvider.id,
+    connected: activeProvider.isConnected(),
+    connectionState,
+    sessionElapsedSec: Number(activeProvider.getSessionElapsedSec().toFixed(1)),
+    idleTimeoutSec,
+    maxSessionSec,
+    chatState,
+    lipsyncEngine: lipSync.getEngine(),
+    lastInferenceMs: lipSync.getLastInferenceMs(),
+    modelCacheHit: lipSync.wasCacheHit(),
+    avatarLoaded: s.avatarLoaded,
+    webgl2Supported: s.webgl2Supported,
+    assetUrl: s.assetUrl,
+    metricsCount: metrics.count(),
+    lastTurn,
+  };
+}
+
+function getMetricsReportString(): string {
+  return metrics.toJsonReport({ status: getStatusSnapshot() });
+}
+
+// Session timer display tick (1 Hz)
+window.setInterval(() => {
+  refreshSessionTimerPill();
+}, 1000);
+
 // UI Bindings
+btnTalk.addEventListener("click", async () => {
+  if (activeProvider.isConnected()) {
+    disconnectActiveProvider("Ended call ($0 idle).");
+    return;
+  }
+  try {
+    await connectActiveProvider();
+    if (!togglePtt.checked) {
+      await activeProvider.startMic();
+    }
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    updateBanner(`Connect error: ${msg}`);
+  }
+});
+
+togglePtt.addEventListener("change", () => {
+  const pttOn = togglePtt.checked;
+  activeProvider.setPushToTalkMode(pttOn);
+  btnPtt.hidden = !pttOn;
+  if (pttOn && activeProvider.isMicActive()) {
+    activeProvider.stopMic();
+  }
+});
+
+const startPttHold = async (event: Event) => {
+  event.preventDefault();
+  btnPtt.classList.add("btn-active");
+  try {
+    audio.ensureContext();
+    if (!activeProvider.isConnected()) {
+      await activeProvider.connect();
+    }
+    await activeProvider.startMic();
+  } catch (err) {
+    btnPtt.classList.remove("btn-active");
+    const msg = err instanceof Error ? err.message : String(err);
+    updateBanner(`Mic error: ${msg}`);
+  }
+};
+
+const endPttHold = () => {
+  if (!btnPtt.classList.contains("btn-active")) return;
+  btnPtt.classList.remove("btn-active");
+  activeProvider.commitPushToTalk();
+};
+
+btnPtt.addEventListener("pointerdown", startPttHold);
+btnPtt.addEventListener("pointerup", endPttHold);
+btnPtt.addEventListener("pointercancel", endPttHold);
+btnPtt.addEventListener("pointerleave", endPttHold);
+
 chatForm.addEventListener("submit", (event) => {
   event.preventDefault();
   const text = textInput.value.trim();
@@ -336,7 +646,7 @@ chatForm.addEventListener("submit", (event) => {
 });
 
 btnInterrupt.addEventListener("click", () => {
-  triggerBargeIn();
+  void triggerBargeIn();
 });
 
 selectProvider.addEventListener("change", () => {
@@ -344,30 +654,12 @@ selectProvider.addEventListener("change", () => {
   void setProvider(next);
 });
 
-btnMic.addEventListener("click", async () => {
-  audio.ensureContext();
-  if (activeProvider.isMicActive()) {
-    activeProvider.stopMic();
-    btnMic.textContent = "Mic Off";
-    btnMic.classList.remove("btn-active");
-  } else {
-    try {
-      await activeProvider.startMic();
-      btnMic.textContent = "Mic On";
-      btnMic.classList.add("btn-active");
-    } catch (err) {
-      const msg = err instanceof Error ? err.message : String(err);
-      updateBanner(`Mic error: ${msg}`);
-    }
-  }
-});
-
 btnPromptPl.addEventListener("click", () => {
   void triggerUserTurn("Cześć Juicer! Jak się dzisiaj masz?");
 });
 
 btnPromptEn.addEventListener("click", () => {
-  void triggerUserTurn("Hey Juicer, give me a quick status check on lip-sync and latency.");
+  void triggerUserTurn("Hey Juicer, give me a quick status check on lip-sync and latency?");
 });
 
 btnOnnx.addEventListener("click", async () => {
@@ -391,37 +683,80 @@ btnExport.addEventListener("click", () => {
   metrics.downloadJsonl();
 });
 
+btnExportJson.addEventListener("click", () => {
+  metrics.downloadJson({ status: getStatusSnapshot() });
+});
+
+btnCopyJson.addEventListener("click", async () => {
+  const payload = getMetricsReportString();
+  try {
+    if (navigator.clipboard && typeof navigator.clipboard.writeText === "function") {
+      await navigator.clipboard.writeText(payload);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = payload;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    const prev = btnCopyJson.textContent;
+    btnCopyJson.textContent = "Copied!";
+    window.setTimeout(() => {
+      btnCopyJson.textContent = prev || "Copy JSON";
+    }, 1400);
+  } catch {
+    updateBanner("Unable to copy JSON — use Export Metrics JSON instead.");
+  }
+});
+
 window.addEventListener("keydown", (event) => {
   if (event.code !== "Space") return;
   const activeTag = document.activeElement?.tagName;
   if (activeTag === "INPUT" || activeTag === "TEXTAREA") return;
   event.preventDefault();
-  triggerBargeIn();
+  void triggerBargeIn();
+});
+
+// Cost guards: disconnect immediately on hidden tab, pagehide, and beforeunload.
+document.addEventListener("visibilitychange", () => {
+  if (document.visibilityState === "hidden" && activeProvider.isConnected()) {
+    disconnectActiveProvider("Disconnected when tab became hidden ($0 idle).");
+  }
+});
+
+window.addEventListener("pagehide", () => {
+  if (activeProvider.isConnected()) {
+    disconnectActiveProvider("Disconnected on pagehide.");
+  }
+});
+
+window.addEventListener("beforeunload", () => {
+  activeProvider.disconnect("Disconnected on unload.");
+  stage.dispose();
+  audio.dispose();
 });
 
 // Expose deterministic automation hooks for Playwright benchmarking.
 window.__SPARKLIVE_APP__ = {
+  connect: connectActiveProvider,
+  disconnect: disconnectActiveProvider,
   triggerUserTurn,
+  sendAudioTurn,
+  playTestAudio,
   triggerBargeIn,
   getRawJsonl: () => metrics.toJsonl(),
-  getStatus: () => {
-    const s = stage.getStatus();
-    return {
-      provider: activeProvider.id,
-      chatState,
-      lipsyncEngine: lipSync.getEngine(),
-      avatarLoaded: s.avatarLoaded,
-      webgl2Supported: s.webgl2Supported,
-      assetUrl: s.assetUrl,
-      metricsCount: metrics.count(),
-      lastTurn,
-    };
-  },
+  getMetricsReport: getMetricsReportString,
+  getMetricsSummary: () => metrics.summarize(),
+  getStatus: getStatusSnapshot,
   setProvider,
   loadOnnxModel: (url?: string) => lipSync.loadOnnxModel(url ?? onnxModelUrl),
 };
 
-// Bootstrap
+// Bootstrap: initialize stage FIRST (non-blocking), keep voice DISCONNECTED ($0 idle),
+// then lazy-load wav2arkit_q4.onnx in the background (unless weak device or ?lipsync=dsp).
 async function bootstrap(): Promise<void> {
   const health = await detectHealth();
   let chosenProvider: VoiceProviderId = "mock";
@@ -434,16 +769,11 @@ async function bootstrap(): Promise<void> {
   await setProvider(chosenProvider);
   await stage.init();
 
-  // Only auto-fetch the ~400 MB ONNX model when explicitly requested via ?lipsync=onnx or ?onnx=.
-  if (lipsyncOverride === "onnx" || params.has("onnx")) {
-    void lipSync.loadOnnxModel(onnxModelUrl);
+  if (shouldAutoLoadOnnx()) {
+    window.setTimeout(() => {
+      void lipSync.loadOnnxModel(onnxModelUrl);
+    }, 300);
   }
 }
 
 void bootstrap();
-
-window.addEventListener("beforeunload", () => {
-  activeProvider.disconnect();
-  stage.dispose();
-  audio.dispose();
-});

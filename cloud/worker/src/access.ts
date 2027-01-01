@@ -2,6 +2,7 @@
 // Defense-in-depth Cloudflare Access JWT verification using Web Crypto.
 
 export const CF_ACCESS_JWT_HEADER = "Cf-Access-Jwt-Assertion";
+export const CF_ACCESS_COOKIE_NAME = "CF_Authorization";
 
 export interface AccessEnv {
   CF_ACCESS_TEAM_DOMAIN?: string;
@@ -289,6 +290,30 @@ async function getSigningKey(certsUrl: string, kid: string): Promise<CryptoKey |
   return fetched ? lookupKey(fetched, kid) : null;
 }
 
+function extractAccessCookie(cookieHeader: string | null): string | null {
+  if (!cookieHeader) {
+    return null;
+  }
+  const segments = cookieHeader.split(";");
+  let found: string | null = null;
+  for (const segment of segments) {
+    const eqIdx = segment.indexOf("=");
+    if (eqIdx === -1) continue;
+    const name = segment.slice(0, eqIdx).trim();
+    if (name !== CF_ACCESS_COOKIE_NAME) continue;
+    const value = segment.slice(eqIdx + 1).trim();
+    if (!value) {
+      return null;
+    }
+    if (found !== null && found !== value) {
+      // Fail closed on conflicting duplicate CF_Authorization cookies.
+      return null;
+    }
+    found = value;
+  }
+  return found;
+}
+
 export async function verifyCloudflareAccessJwt(
   request: Request,
   env: AccessEnv
@@ -298,7 +323,12 @@ export async function verifyCloudflareAccessJwt(
     return { ok: false, reason: "missing_or_invalid_config" };
   }
 
-  const token = request.headers.get(CF_ACCESS_JWT_HEADER);
+  // Prefer Cf-Access-Jwt-Assertion header strictly when present; only fall back to
+  // CF_Authorization cookie when the header is absent (e.g., browser WebSocket upgrades).
+  const hasHeader = request.headers.has(CF_ACCESS_JWT_HEADER);
+  const token = hasHeader
+    ? request.headers.get(CF_ACCESS_JWT_HEADER)
+    : extractAccessCookie(request.headers.get("Cookie"));
   if (!token || token.length === 0 || token.length > MAX_JWT_LENGTH) {
     return { ok: false, reason: "missing_or_oversized_token" };
   }

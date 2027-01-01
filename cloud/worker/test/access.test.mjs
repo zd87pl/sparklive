@@ -40,6 +40,7 @@ const CERTS_URL = `${TEAM_DOMAIN}/cdn-cgi/access/certs`;
 const AUD = "cb9bde3c1454822ca37d6ace6505c42edcf19ea147dd53254a9cb02d69b3cd4c";
 const ALLOWED_EMAIL = "zd@pm.me";
 const ACCESS_HEADER = "Cf-Access-Jwt-Assertion";
+const WORKER_ORIGIN = "https://worker.example";
 
 function base64UrlEncodeBytes(bytes) {
   return Buffer.from(bytes)
@@ -105,6 +106,11 @@ function validPayload(overrides = {}) {
 
 function makeEnv(overrides = {}) {
   const r2Body = new TextEncoder().encode("0123456789abcdef");
+  const onnxBody = new TextEncoder().encode("onnx-q4-stub-bytes");
+  const store = new Map([
+    ["juicer-avatar.zip", { body: r2Body, contentType: "application/zip", etag: '"etag-1"' }],
+    ["wav2arkit_q4.onnx", { body: onnxBody, contentType: "application/octet-stream", etag: '"etag-2"' }],
+  ]);
   return {
     CF_ACCESS_TEAM_DOMAIN: TEAM_DOMAIN,
     CF_ACCESS_AUD: AUD,
@@ -119,24 +125,26 @@ function makeEnv(overrides = {}) {
     },
     AVATAR_BUCKET: {
       async head(key) {
-        if (key !== "juicer-avatar.zip") return null;
+        const entry = store.get(key);
+        if (!entry) return null;
         return {
-          size: r2Body.byteLength,
-          httpEtag: '"etag-1"',
-          httpMetadata: { contentType: "application/zip", cacheControl: "public, max-age=31536000" },
+          size: entry.body.byteLength,
+          httpEtag: entry.etag,
+          httpMetadata: { contentType: entry.contentType, cacheControl: "public, max-age=31536000" },
         };
       },
       async get(key, options) {
-        if (key !== "juicer-avatar.zip") return null;
+        const entry = store.get(key);
+        if (!entry) return null;
         const slice = options?.range
-          ? r2Body.slice(options.range.offset, options.range.offset + options.range.length)
-          : r2Body;
+          ? entry.body.slice(options.range.offset, options.range.offset + options.range.length)
+          : entry.body;
         return {
           body: slice,
-          size: r2Body.byteLength,
-          httpEtag: '"etag-1"',
+          size: entry.body.byteLength,
+          httpEtag: entry.etag,
           writeHttpMetadata(headers) {
-            headers.set("Content-Type", "application/zip");
+            headers.set("Content-Type", entry.contentType);
             headers.set("Cache-Control", "public, max-age=31536000");
           },
         };
@@ -170,6 +178,7 @@ class FakeWebSocket {
 describe("Cloudflare Access JWT verification", () => {
   let worker;
   let resetAccessCertCache;
+  let resetRateLimits;
   let primaryKey;
   let rotatedKey;
   let foreignKey;
@@ -185,7 +194,7 @@ describe("Cloudflare Access JWT verification", () => {
       {
         cwd: WORKER_DIR,
         input: [
-          'export { default as worker } from "./src/index.ts";',
+          'export { default as worker, resetRateLimits } from "./src/index.ts";',
           'export { resetAccessCertCache } from "./src/access.ts";',
         ].join("\n"),
         encoding: "utf8",
@@ -195,6 +204,7 @@ describe("Cloudflare Access JWT verification", () => {
     const mod = await import(`data:text/javascript;base64,${Buffer.from(bundled, "utf8").toString("base64")}`);
     worker = mod.worker;
     resetAccessCertCache = mod.resetAccessCertCache;
+    resetRateLimits = mod.resetRateLimits;
 
     [primaryKey, rotatedKey, foreignKey] = await Promise.all([
       generateSigningKeyPair("kid-primary"),
@@ -209,6 +219,7 @@ describe("Cloudflare Access JWT verification", () => {
     originalWebSocketPair = globalThis.WebSocketPair;
     originalResponse = globalThis.Response;
     resetAccessCertCache();
+    resetRateLimits();
   });
 
   afterEach(() => {
@@ -221,6 +232,7 @@ describe("Cloudflare Access JWT verification", () => {
       globalThis.WebSocketPair = originalWebSocketPair;
     }
     resetAccessCertCache();
+    resetRateLimits();
   });
 
   function mockCerts(jwks = { keys: [primaryKey.jwk] }, onFetch) {
@@ -282,6 +294,8 @@ describe("Cloudflare Access JWT verification", () => {
     );
     assert.equal(optionsRes.status, 204);
     assert.equal(optionsRes.headers.get("Cache-Control"), "private, max-age=86400");
+    assert.equal(optionsRes.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(optionsRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
 
     // HEAD /api/assets/*
     const headRes = await worker.fetch(
@@ -293,8 +307,10 @@ describe("Cloudflare Access JWT verification", () => {
     );
     assert.equal(headRes.status, 200);
     assert.equal(headRes.headers.get("Cache-Control"), "private, max-age=86400");
+    assert.equal(headRes.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(headRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
 
-    // Full GET /api/assets/* overrides R2 public metadata with private cache control
+    // Full GET /api/assets/* overrides R2 public metadata with private cache control & same-origin CORP
     const getAssetRes = await worker.fetch(
       new Request("https://worker.example/api/assets/juicer-avatar.zip", {
         headers: { [ACCESS_HEADER]: token },
@@ -303,7 +319,21 @@ describe("Cloudflare Access JWT verification", () => {
     );
     assert.equal(getAssetRes.status, 200);
     assert.equal(getAssetRes.headers.get("Cache-Control"), "private, max-age=86400");
+    assert.equal(getAssetRes.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(getAssetRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
     assert.equal(await getAssetRes.text(), "0123456789abcdef");
+
+    // Allowlisted quantized ONNX model asset succeeds with no wildcard CORS
+    const onnxRes = await worker.fetch(
+      new Request("https://worker.example/api/assets/wav2arkit_q4.onnx", {
+        headers: { [ACCESS_HEADER]: token },
+      }),
+      env
+    );
+    assert.equal(onnxRes.status, 200);
+    assert.equal(onnxRes.headers.get("Access-Control-Allow-Origin"), null);
+    assert.equal(onnxRes.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+    assert.equal(await onnxRes.text(), "onnx-q4-stub-bytes");
 
     // Ranged GET /api/assets/* overrides R2 public metadata with private cache control
     const rangeAssetRes = await worker.fetch(
@@ -317,7 +347,7 @@ describe("Cloudflare Access JWT verification", () => {
     assert.equal(rangeAssetRes.headers.get("Content-Range"), "bytes 0-3/16");
     assert.equal(await rangeAssetRes.text(), "0123");
 
-    // Missing R2 asset JSON error stays no-store
+    // Non-allowlisted asset keys return 404
     const notFoundRes = await worker.fetch(
       new Request("https://worker.example/api/assets/missing.zip", {
         headers: { [ACCESS_HEADER]: token },
@@ -327,7 +357,7 @@ describe("Cloudflare Access JWT verification", () => {
     assert.equal(notFoundRes.status, 404);
     assert.equal(notFoundRes.headers.get("Cache-Control"), "no-store");
 
-    // POST /api/realtime/token
+    // POST /api/realtime/token with matching Origin
     globalThis.fetch = async (input) => {
       const url = typeof input === "string" ? input : input.url;
       if (url === "https://api.x.ai/v1/realtime/client_secrets") {
@@ -341,14 +371,19 @@ describe("Cloudflare Access JWT verification", () => {
     const tokenRes = await worker.fetch(
       new Request("https://worker.example/api/realtime/token", {
         method: "POST",
-        headers: { [ACCESS_HEADER]: token },
+        headers: {
+          [ACCESS_HEADER]: token,
+          Origin: WORKER_ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "grok-voice-latest" }),
       }),
       env
     );
     assert.equal(tokenRes.status, 200);
     assert.deepEqual(await tokenRes.json(), { value: "ephemeral" });
 
-    // GET /api/realtime/ws preserves 101 and webSocket object (Node undici rejects status 101).
+    // GET /api/realtime/ws with matching Origin preserves 101 and webSocket object.
     const pairClient = new FakeWebSocket();
     const pairServer = new FakeWebSocket();
     const upstreamWs = new FakeWebSocket();
@@ -379,9 +414,10 @@ describe("Cloudflare Access JWT verification", () => {
       throw new Error(`Unexpected fetch URL: ${url}`);
     };
     const wsRes = await worker.fetch(
-      new Request("https://worker.example/api/realtime/ws", {
+      new Request("https://worker.example/api/realtime/ws?model=grok-voice-latest", {
         headers: {
           [ACCESS_HEADER]: token,
+          Origin: WORKER_ORIGIN,
           Upgrade: "websocket",
         },
       }),
@@ -683,5 +719,313 @@ describe("Cloudflare Access JWT verification", () => {
       rotatedToken
     );
     assert.equal(getCertCalls(), 3);
+  });
+
+  it("accepts CF_Authorization cookie for realtime token and WS upgrades, but never falls back when header is invalid", async () => {
+    const token = await signJwt(primaryKey, validPayload());
+    const env = makeEnv({ XAI_API_KEY: "stub-key" });
+    const pairClient = new FakeWebSocket();
+    const pairServer = new FakeWebSocket();
+    const upstreamWs = new FakeWebSocket();
+
+    globalThis.WebSocketPair = class {
+      constructor() {
+        this[0] = pairClient;
+        this[1] = pairServer;
+      }
+    };
+    const NativeResponse = originalResponse;
+    globalThis.Response = class extends NativeResponse {
+      constructor(body, init) {
+        if (init?.status === 101 && init?.webSocket) {
+          return { status: 101, webSocket: init.webSocket, headers: new Headers(init.headers) };
+        }
+        super(body, init);
+      }
+    };
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === CERTS_URL) {
+        return new Response(JSON.stringify({ keys: [primaryKey.jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://api.x.ai/v1/realtime/client_secrets") {
+        return new Response(JSON.stringify({ value: "cookie-ephemeral" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://api.x.ai/v1/realtime")) {
+        return { status: 101, webSocket: upstreamWs, text: async () => "" };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    const cookieTokenRes = await worker.fetch(
+      new Request("https://worker.example/api/realtime/token", {
+        method: "POST",
+        headers: {
+          Cookie: `other=1; CF_Authorization=${token}`,
+          Origin: WORKER_ORIGIN,
+        },
+      }),
+      env
+    );
+    assert.equal(cookieTokenRes.status, 200);
+
+    const cookieWsRes = await worker.fetch(
+      new Request("https://worker.example/api/realtime/ws", {
+        headers: {
+          Cookie: `CF_Authorization=${token}`,
+          Origin: WORKER_ORIGIN,
+          Upgrade: "websocket",
+        },
+      }),
+      env
+    );
+    assert.equal(cookieWsRes.status, 101);
+    assert.equal(cookieWsRes.webSocket, pairClient);
+
+    // Invalid explicit header must NOT fall back to a valid cookie.
+    const badHeaderRes = await worker.fetch(
+      new Request("https://worker.example/api/realtime/token", {
+        method: "POST",
+        headers: {
+          [ACCESS_HEADER]: "invalid.jwt.value",
+          Cookie: `CF_Authorization=${token}`,
+          Origin: WORKER_ORIGIN,
+        },
+      }),
+      env
+    );
+    await assertForbiddenNoStore(badHeaderRes, token);
+
+    // Conflicting duplicate CF_Authorization cookies fail closed.
+    const dupCookieRes = await worker.fetch(
+      new Request("https://worker.example/api/health", {
+        headers: {
+          Cookie: `CF_Authorization=${token}; CF_Authorization=other.jwt.value`,
+        },
+      }),
+      env
+    );
+    await assertForbiddenNoStore(dupCookieRes, token);
+  });
+
+  it("enforces strict same-origin Origin checks on /api/realtime/token and /api/realtime/ws", async () => {
+    const token = await signJwt(primaryKey, validPayload());
+    const env = makeEnv({ XAI_API_KEY: "stub-key" });
+    mockCerts();
+
+    const badOrigins = [null, "https://evil.example", "http://worker.example", "null"];
+    for (const origin of badOrigins) {
+      const tokenHeaders = { [ACCESS_HEADER]: token };
+      const wsHeaders = { [ACCESS_HEADER]: token, Upgrade: "websocket" };
+      if (origin !== null) {
+        tokenHeaders.Origin = origin;
+        wsHeaders.Origin = origin;
+      }
+
+      const tokenRes = await worker.fetch(
+        new Request("https://worker.example/api/realtime/token", {
+          method: "POST",
+          headers: tokenHeaders,
+        }),
+        env
+      );
+      assert.equal(tokenRes.status, 403);
+
+      const wsRes = await worker.fetch(
+        new Request("https://worker.example/api/realtime/ws", {
+          headers: wsHeaders,
+        }),
+        env
+      );
+      assert.equal(wsRes.status, 403);
+    }
+  });
+
+  it("enforces per-identity rate limits on /api/realtime/token (15/min) and /api/realtime/ws (10/min)", async () => {
+    const token = await signJwt(primaryKey, validPayload());
+    const env = makeEnv({ XAI_API_KEY: "stub-key" });
+    const pairClient = new FakeWebSocket();
+    const pairServer = new FakeWebSocket();
+    const upstreamWs = new FakeWebSocket();
+
+    globalThis.WebSocketPair = class {
+      constructor() {
+        this[0] = pairClient;
+        this[1] = pairServer;
+      }
+    };
+    const NativeResponse = originalResponse;
+    globalThis.Response = class extends NativeResponse {
+      constructor(body, init) {
+        if (init?.status === 101 && init?.webSocket) {
+          return { status: 101, webSocket: init.webSocket, headers: new Headers(init.headers) };
+        }
+        super(body, init);
+      }
+    };
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === CERTS_URL) {
+        return new Response(JSON.stringify({ keys: [primaryKey.jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://api.x.ai/v1/realtime/client_secrets") {
+        return new Response(JSON.stringify({ value: "ephemeral" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url.startsWith("https://api.x.ai/v1/realtime")) {
+        return { status: 101, webSocket: upstreamWs, text: async () => "" };
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    for (let i = 0; i < 15; i++) {
+      const res = await worker.fetch(
+        new Request("https://worker.example/api/realtime/token", {
+          method: "POST",
+          headers: { [ACCESS_HEADER]: token, Origin: WORKER_ORIGIN },
+        }),
+        env
+      );
+      assert.equal(res.status, 200, `token request ${i + 1} should succeed`);
+    }
+    const tokenLimited = await worker.fetch(
+      new Request("https://worker.example/api/realtime/token", {
+        method: "POST",
+        headers: { [ACCESS_HEADER]: token, Origin: WORKER_ORIGIN },
+      }),
+      env
+    );
+    assert.equal(tokenLimited.status, 429);
+    assert.ok(Number(tokenLimited.headers.get("Retry-After")) >= 1);
+
+    for (let i = 0; i < 10; i++) {
+      const res = await worker.fetch(
+        new Request("https://worker.example/api/realtime/ws", {
+          headers: {
+            [ACCESS_HEADER]: token,
+            Origin: WORKER_ORIGIN,
+            Upgrade: "websocket",
+          },
+        }),
+        env
+      );
+      assert.equal(res.status, 101, `ws upgrade ${i + 1} should succeed`);
+    }
+    const wsLimited = await worker.fetch(
+      new Request("https://worker.example/api/realtime/ws", {
+        headers: {
+          [ACCESS_HEADER]: token,
+          Origin: WORKER_ORIGIN,
+          Upgrade: "websocket",
+        },
+      }),
+      env
+    );
+    assert.equal(wsLimited.status, 429);
+    assert.ok(Number(wsLimited.headers.get("Retry-After")) >= 1);
+  });
+
+  it("enforces model allowlist [grok-4.7, grok-voice-latest] and asset key allowlist", async () => {
+    const token = await signJwt(primaryKey, validPayload());
+    const env = makeEnv({ XAI_API_KEY: "stub-key" });
+    globalThis.fetch = async (input) => {
+      const url = typeof input === "string" ? input : input.url;
+      if (url === CERTS_URL) {
+        return new Response(JSON.stringify({ keys: [primaryKey.jwk] }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      if (url === "https://api.x.ai/v1/realtime/client_secrets") {
+        return new Response(JSON.stringify({ value: "ephemeral" }), {
+          status: 200,
+          headers: { "Content-Type": "application/json" },
+        });
+      }
+      throw new Error(`Unexpected fetch URL: ${url}`);
+    };
+
+    // Allowed models on /api/realtime/token
+    for (const model of ["grok-4.7", "grok-voice-latest"]) {
+      const res = await worker.fetch(
+        new Request("https://worker.example/api/realtime/token", {
+          method: "POST",
+          headers: {
+            [ACCESS_HEADER]: token,
+            Origin: WORKER_ORIGIN,
+            "Content-Type": "application/json",
+          },
+          body: JSON.stringify({ model }),
+        }),
+        env
+      );
+      assert.equal(res.status, 200);
+    }
+
+    // Disallowed models on /api/realtime/token (body + query) and /api/realtime/ws
+    const badBodyModel = await worker.fetch(
+      new Request("https://worker.example/api/realtime/token", {
+        method: "POST",
+        headers: {
+          [ACCESS_HEADER]: token,
+          Origin: WORKER_ORIGIN,
+          "Content-Type": "application/json",
+        },
+        body: JSON.stringify({ model: "gpt-4o-realtime" }),
+      }),
+      env
+    );
+    assert.equal(badBodyModel.status, 400);
+
+    const badQueryModel = await worker.fetch(
+      new Request("https://worker.example/api/realtime/token?model=unauthorized-model", {
+        method: "POST",
+        headers: { [ACCESS_HEADER]: token, Origin: WORKER_ORIGIN },
+      }),
+      env
+    );
+    assert.equal(badQueryModel.status, 400);
+
+    const badWsModel = await worker.fetch(
+      new Request("https://worker.example/api/realtime/ws?model=unauthorized-model", {
+        headers: {
+          [ACCESS_HEADER]: token,
+          Origin: WORKER_ORIGIN,
+          Upgrade: "websocket",
+        },
+      }),
+      env
+    );
+    assert.equal(badWsModel.status, 400);
+
+    // Asset key allowlist: only juicer-avatar.zip and wav2arkit_q4.onnx allowed.
+    for (const disallowedKey of [
+      "wav2arkit_cpu.onnx",
+      "secrets.json",
+      "../juicer-avatar.zip",
+      "sub/juicer-avatar.zip",
+      "%2e%2e/juicer-avatar.zip",
+    ]) {
+      const res = await worker.fetch(
+        new Request(`https://worker.example/api/assets/${disallowedKey}`, {
+          headers: { [ACCESS_HEADER]: token },
+        }),
+        env
+      );
+      assert.equal(res.status, 404, `expected 404 for asset key ${disallowedKey}`);
+      assert.equal(res.headers.get("Access-Control-Allow-Origin"), null);
+      assert.equal(res.headers.get("Cross-Origin-Resource-Policy"), "same-origin");
+    }
   });
 });

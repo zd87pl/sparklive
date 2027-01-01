@@ -7,7 +7,7 @@
 #   scripts/secret_scan.sh [--report <path>] [dir...]
 # Defaults:
 #   report: ${SECRET_SCAN_REPORT:-./secret-scan-report.json}
-#   dirs:   web/juicer/dist cloud/worker/src
+#   dirs:   web/juicer/dist web/juicer/src cloud/worker/src
 
 set -euo pipefail
 
@@ -29,7 +29,7 @@ while [[ $# -gt 0 ]]; do
 done
 
 if [[ ${#TARGETS[@]} -eq 0 ]]; then
-  TARGETS=("${REPO_ROOT}/web/juicer/dist" "${REPO_ROOT}/cloud/worker/src")
+  TARGETS=("${REPO_ROOT}/web/juicer/dist" "${REPO_ROOT}/web/juicer/src" "${REPO_ROOT}/cloud/worker/src")
 fi
 
 python3 - "${REPORT_PATH}" "${TARGETS[@]}" <<'PY'
@@ -103,13 +103,15 @@ for target in targets:
                         }
                     )
 
+ok = len(findings) == 0 and scanned_files > 0 and len(missing_dirs) == 0
+
 report = {
     "timestamp": datetime.datetime.now(datetime.timezone.utc).isoformat(),
     "targets": [str(t) for t in targets],
     "missingTargets": missing_dirs,
     "scannedFiles": scanned_files,
     "findingCount": len(findings),
-    "ok": len(findings) == 0,
+    "ok": ok,
     "findings": findings,
 }
 
@@ -117,13 +119,19 @@ report_path.parent.mkdir(parents=True, exist_ok=True)
 report_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
 
 print(
-    f"[secret-scan] scanned={scanned_files} findings={len(findings)} report={report_path}"
+    f"[secret-scan] scanned={scanned_files} missing={len(missing_dirs)} findings={len(findings)} ok={str(ok).lower()} report={report_path}"
 )
+if missing_dirs:
+    for missing in missing_dirs:
+        print(f"[secret-scan] FAIL missing target directory/file: {missing}", file=sys.stderr)
+if scanned_files == 0:
+    print("[secret-scan] FAIL scanned 0 files", file=sys.stderr)
 if findings:
     for item in findings:
         print(
             f"[secret-scan] FAIL rule={item['rule']} file={item['file']}:{item['line']} preview={item['preview']}",
             file=sys.stderr,
         )
+if not ok:
     sys.exit(1)
 PY

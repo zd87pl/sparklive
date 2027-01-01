@@ -4,17 +4,27 @@
 import type { ChatState } from "../metrics";
 
 export type VoiceProviderId = "mock" | "xai";
+export type ConnectionState = "disconnected" | "connecting" | "connected";
 
 export interface TurnMetricsEvent {
   provider: VoiceProviderId;
   responseLatencyMs: number | null;
+  responseLatencyMethod?: string;
   bargeInMs: number | null;
-  lipsyncOffsetMs: number;
+  bargeInMethod?: string;
+  lipsyncOffsetMs: number; // Back-compat alias for schedulerJitterMs
+  schedulerJitterMs: number;
   interrupted: boolean;
+}
+
+export interface SessionTimeouts {
+  idleTimeoutSec: number;
+  maxSessionSec: number;
 }
 
 export interface VoiceProviderCallbacks {
   onStateChange: (state: ChatState) => void;
+  onConnectionChange?: (state: ConnectionState, reason?: string) => void;
   onUserTranscript: (text: string) => void;
   onAssistantText: (text: string, isFinal: boolean) => void;
   onTurnComplete: (metrics: TurnMetricsEvent) => void;
@@ -26,11 +36,17 @@ export interface VoiceProvider {
   readonly id: VoiceProviderId;
   readonly label: string;
   connect(): Promise<void>;
-  disconnect(): void;
+  disconnect(reason?: string): void;
+  isConnected(): boolean;
+  getSessionElapsedSec(): number;
+  setTimeouts(timeouts: SessionTimeouts): void;
   sendText(text: string): Promise<void>;
+  sendAudioTurn(pcm16kBase64: string, sampleRate?: number): Promise<void>;
   startMic(): Promise<void>;
   stopMic(): void;
-  interrupt(): number; // Returns exact bargeInMs (interrupt -> audio + mouth stopped)
+  setPushToTalkMode(enabled: boolean): void;
+  commitPushToTalk(): void;
+  interrupt(userSpeechOnsetMs?: number): Promise<number | null>;
   setSpeechApiEnabled(enabled: boolean): void;
   isMicActive(): boolean;
 }
