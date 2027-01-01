@@ -241,3 +241,87 @@ The engine and its model plugins (C++ and CUDA) live in [`Enntity/glitter`](http
 ## License
 
 Apache License 2.0 ([LICENSE](LICENSE)). Copyright 2026 Enntity Labs. The models SparkLive runs are licensed separately by their authors.
+
+---
+
+## Cloud & Browser Avatar (Phase 1 — Juicer)
+
+Phase 1 adds a self-contained cloud avatar generation pipeline, a browser-based 3D Gaussian Splat avatar app, a stateless Cloudflare Worker proxy/asset host, and deployment/benchmark scripts — without modifying any existing local SparkLive Python, MLX, bridge, gateway, or studio code.
+
+### Architecture
+
+- **`cloud/lam/`** — One-shot 3D Gaussian Head generator using Alibaba `aigc3d/LAM`, Blender 4.0.2, Autodesk FBX SDK, and `sample_oac.tar`. Exports OpenAvatarChat-compatible `avatar.zip` (`avatar/offset.ply`, `avatar/animation.glb`, `avatar/skin.glb`, `avatar/vertex_order.json`, optional `avatar/iris_occlusion.json`).
+- **`web/juicer/`** — Vite + TypeScript + Three.js browser app using `@myned-ai/gsplat-flame-avatar-renderer` (`^1.4.0`), `jszip`, and `onnxruntime-web`:
+  - Loads avatar ZIP from `?asset=` or `VITE_AVATAR_ASSET_URL` (default `/api/assets/juicer-avatar.zip`) with WebGL2 detection, progress bar, and graceful animated 2D fallback UI driven by the same ARKit-52 blendshapes.
+  - **`src/lipsync/wav2arkit.ts`**: runs `wav2arkit_cpu.onnx` (`audio_waveform` `[1, samples]` 16 kHz → `blendshapes` `[1, frames, 52]` 30 fps) with WebGPU first and automatic WASM fallback, plus an immediate deterministic DSP formant/energy fallback (`?lipsync=dsp` or while weights load). Tracks `lipsyncEngine`, exact `lipsyncOffsetMs`, procedural blinks, gaze drift, and idle neck pose.
+  - **`src/voice/`**: swappable `VoiceProvider` interface with `XaiRealtimeVoiceProvider` (default when `XAI_API_KEY` is set; xAI Grok Voice `Ara`, active brain model `grok-4.7`, fallback metadata `gemini-helium-xhigh`, via `/api/realtime/token` or `/api/realtime/ws`) and `MockVoiceProvider` (fallback when `XAI_API_KEY` is unset or selected via UI / `?provider=mock`; bilingual PL/EN responses + synthesized 16 kHz WebAudio PCM + optional Web Speech API toggle).
+  - **Barge-in**: `Interrupt` button, `Space` key, or mic VAD immediately stops WebAudio playback, clears pending frames, cancels the active turn, switches state to `Listening`, and measures `bargeInMs`.
+  - **Metrics mode** (`?metrics=1` or toggle): stores raw `frame` and `turn` JSONL records in `window.__SPARKLIVE_METRICS__` with `Export JSONL` download and Playwright automation hooks (`window.__SPARKLIVE_APP__`).
+- **`cloud/worker/`** — Cloudflare Worker (`sparklive-juicer-avatar`) serving `web/juicer/dist` with `Cross-Origin-Opener-Policy: same-origin` and `Cross-Origin-Embedder-Policy: credentialless` for `SharedArrayBuffer`, plus:
+  - `GET /api/health` — reports active provider (`mock` vs `xai`), `hasXaiKey`, `hasAvatarBucket`, primary model, and fallback metadata.
+  - `GET|HEAD /api/assets/:key` — streams objects from R2 binding `AVATAR_BUCKET` (`juicer-avatar`) with HTTP Range support and CORS/CORP headers.
+  - `POST /api/realtime/token` — mints xAI ephemeral client secret (`501` with mock fallback hint when `XAI_API_KEY` is unset).
+  - `GET /api/realtime/ws` — WebSocket proxy to `wss://api.x.ai/v1/realtime` injecting `Authorization: Bearer ${XAI_API_KEY}` server-side (`501` when unset).
+- **`scripts/`** — `deploy_cloudflare.sh`, `secret_scan.sh`, and Playwright `benchmark.mjs`.
+
+### Environment Variables
+
+Never hardcode or commit any credentials. Configure via environment variables or Cloudflare Worker secrets:
+
+| Variable | Used by | Description |
+|---|---|---|
+| `RUNPOD_API_KEY` | `cloud/lam/runpod_generate.sh` | RunPod REST API v2 key for ephemeral GPU pod creation/termination |
+| `CLOUDFLARE_API_TOKEN` | `runpod_generate.sh`, `deploy_cloudflare.sh` | Cloudflare API token with R2 write and Workers deploy permissions |
+| `CLOUDFLARE_ACCOUNT_ID` | `runpod_generate.sh`, `deploy_cloudflare.sh` | Cloudflare account ID |
+| `R2_BUCKET` | `runpod_generate.sh` | Target R2 bucket name (default: `juicer-avatar`) |
+| `XAI_API_KEY` | Cloudflare Worker secret (`wrangler secret put XAI_API_KEY`) | Enables live xAI Grok Voice (`Ara`, brain `grok-4.7`) by default without any frontend code changes |
+| `VITE_AVATAR_ASSET_URL` | `web/juicer` build (optional) | Overrides default `/api/assets/juicer-avatar.zip` asset URL |
+| `VITE_WAV2ARKIT_MODEL_URL` | `web/juicer` build (optional) | Overrides default `/api/assets/wav2arkit_cpu.onnx` model URL |
+
+### Generate the LAM Avatar & Upload to R2
+
+```bash
+# Build image (place fbx-2020.3.4-cp310-cp310-manylinux1_x86_64.whl in cloud/lam/
+# or pass --build-arg FBX_WHEEL_URL=<url>)
+docker build -t sparklive-lam:latest cloud/lam
+
+# Provision a one-off RunPod GPU pod, export juicer-avatar.zip, upload to R2,
+# and always terminate the pod in an EXIT/INT/TERM trap:
+export RUNPOD_API_KEY="..."
+export CLOUDFLARE_API_TOKEN="..."
+export CLOUDFLARE_ACCOUNT_ID="..."
+export R2_BUCKET="juicer-avatar"
+bash cloud/lam/runpod_generate.sh /path/to/portrait.png
+```
+
+### Build, Secret-Scan, and Deploy to Cloudflare
+
+```bash
+export CLOUDFLARE_API_TOKEN="..."
+export CLOUDFLARE_ACCOUNT_ID="..."
+bash scripts/deploy_cloudflare.sh
+
+# Switch from mock voice to live xAI Realtime later with zero code changes:
+cd cloud/worker && npx wrangler secret put XAI_API_KEY
+```
+
+To inspect locally without deploying:
+
+```bash
+cd web/juicer && npm install && npm run build
+bash scripts/secret_scan.sh --report /tmp/secret-scan.json web/juicer/dist cloud/worker/src
+cd cloud/worker && npm install && npx tsc --noEmit
+```
+
+### Benchmark (Desktop & Mobile Emulation)
+
+```bash
+# Serve built app locally (or point --url at your deployed Workers URL)
+cd web/juicer && npm run preview -- --port 4173 &
+
+# Drive 5 turns + 3 barge-in interrupts across 1280x800 desktop and 390x844 mobile:
+# (defaults to the app's active provider — xAI Grok Voice when XAI_API_KEY is set — or pass --provider xai|mock)
+node scripts/benchmark.mjs --url http://127.0.0.1:4173 --out ./results/juicer-bench
+```
+
+Outputs `desktop-frames.jsonl`, `mobile-frames.jsonl`, `desktop-turns.jsonl`, `mobile-turns.jsonl`, and `summary.json`, explicitly distinguishing measured gates (response latency, barge-in latency, lip-sync clock offset, headless desktop/mobile FPS) from gates not yet measurable (physical iPhone/iPad GPU FPS, real human perceptual lip-sync, ONNX model accuracy when on DSP fallback, and production avatar ZIP asset performance).

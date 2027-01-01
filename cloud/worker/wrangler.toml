@@ -1,0 +1,12 @@
+name = "sparklive-juicer-avatar"
+main = "src/index.ts"
+compatibility_date = "2026-12-01"
+
+[assets]
+directory = "../../web/juicer/dist"
+binding = "ASSETS"
+run_worker_first = true
+
+[[r2_buckets]]
+binding = "AVATAR_BUCKET"
+bucket_name = "juicer-avatar"

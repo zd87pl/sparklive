@@ -1,0 +1,11 @@
+{"type":"turn","ts":1798835804079,"provider":"xai","responseLatencyMs":4113.18,"bargeInMs":null,"lipsyncOffsetMs":10.33,"interrupted":false}
+{"type":"turn","ts":1798835807923,"provider":"xai","responseLatencyMs":856.77,"bargeInMs":null,"lipsyncOffsetMs":-9.1,"interrupted":false}
+{"type":"turn","ts":1798835811127,"provider":"xai","responseLatencyMs":862.61,"bargeInMs":null,"lipsyncOffsetMs":-0.13,"interrupted":false}
+{"type":"turn","ts":1798835813790,"provider":"xai","responseLatencyMs":772.8,"bargeInMs":null,"lipsyncOffsetMs":-13.15,"interrupted":false}
+{"type":"turn","ts":1798835816096,"provider":"xai","responseLatencyMs":1115.71,"bargeInMs":null,"lipsyncOffsetMs":3.25,"interrupted":false}
+{"type":"turn","ts":1798835817675,"provider":"xai","responseLatencyMs":778.88,"bargeInMs":0.23,"lipsyncOffsetMs":0,"interrupted":true}
+{"type":"turn","ts":1798835819200,"provider":"xai","responseLatencyMs":743.05,"bargeInMs":null,"lipsyncOffsetMs":-13.67,"interrupted":false}
+{"type":"turn","ts":1798835820014,"provider":"xai","responseLatencyMs":null,"bargeInMs":null,"lipsyncOffsetMs":-1.67,"interrupted":false}
+{"type":"turn","ts":1798835820015,"provider":"xai","responseLatencyMs":null,"bargeInMs":0.09,"lipsyncOffsetMs":0,"interrupted":true}
+{"type":"turn","ts":1798835822862,"provider":"xai","responseLatencyMs":1206.44,"bargeInMs":0.1,"lipsyncOffsetMs":0,"interrupted":true}
+{"type":"turn","ts":1798835823634,"provider":"xai","responseLatencyMs":null,"bargeInMs":null,"lipsyncOffsetMs":-15,"interrupted":false}
